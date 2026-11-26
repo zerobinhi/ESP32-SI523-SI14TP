@@ -1,0 +1,307 @@
+/**
+ * @file svc_power.c
+ * @brief Activity tracking and ESP32 Light Sleep coordinator implementation.
+ */
+
+#include "svc_power.h"
+#include "bsp_board.h"
+#include "lock_config.h"
+#include <esp_check.h>
+#include <esp_log.h>
+#include <esp_sleep.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <inttypes.h>
+#include <string.h>
+
+static const char *TAG = "svc_power";
+
+#define SVC_POWER_POLL_PERIOD_MS       500U
+#define SVC_POWER_PRE_SLEEP_SETTLE_MS  50U
+
+static SemaphoreHandle_t s_pwr_mutex = NULL;
+static TaskHandle_t s_pwr_task = NULL;
+static portMUX_TYPE s_activity_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static int64_t s_last_activity_us = 0;
+static uint32_t s_idle_timeout_sec = LOCK_IDLE_SLEEP_SEC;
+
+static svc_power_participant_t s_participants[LOCK_PWR_MAX_PARTICIPANTS];
+static size_t s_participant_count = 0;
+
+void svc_power_touch_activity(void)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_activity_lock);
+    s_last_activity_us = now;
+    portEXIT_CRITICAL(&s_activity_lock);
+}
+
+int64_t svc_power_get_last_activity_us(void)
+{
+    int64_t ts = 0;
+    portENTER_CRITICAL(&s_activity_lock);
+    ts = s_last_activity_us;
+    portEXIT_CRITICAL(&s_activity_lock);
+    return ts;
+}
+
+static size_t snapshot_participants(svc_power_participant_t *out_list, size_t max_items)
+{
+    if (s_pwr_mutex == NULL)
+    {
+        return 0;
+    }
+    xSemaphoreTake(s_pwr_mutex, portMAX_DELAY);
+    size_t cnt = (s_participant_count < max_items) ? s_participant_count : max_items;
+    if (cnt > 0)
+    {
+        memcpy(out_list, s_participants, cnt * sizeof(svc_power_participant_t));
+    }
+    xSemaphoreGive(s_pwr_mutex);
+    return cnt;
+}
+
+static bool any_participant_busy(const svc_power_participant_t *list, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+    {
+        if (list[i].is_busy != NULL && list[i].is_busy(list[i].ctx))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void restore_wakeup_pins(const svc_power_participant_t *list, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+    {
+        if (list[i].wakeup_gpio == GPIO_NUM_NC)
+        {
+            continue;
+        }
+        esp_err_t err = gpio_wakeup_disable(list[i].wakeup_gpio);
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "gpio_wakeup_disable(%d) failed: %s",
+                     (int)list[i].wakeup_gpio, esp_err_to_name(err));
+        }
+        err = gpio_set_intr_type(list[i].wakeup_gpio, list[i].active_edge);
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "gpio_set_intr_type(%d) failed: %s",
+                     (int)list[i].wakeup_gpio, esp_err_to_name(err));
+        }
+        if (list[i].active_edge != GPIO_INTR_DISABLE)
+        {
+            err = gpio_intr_enable(list[i].wakeup_gpio);
+            if (err != ESP_OK)
+            {
+                ESP_LOGW(TAG, "gpio_intr_enable(%d) failed: %s",
+                         (int)list[i].wakeup_gpio, esp_err_to_name(err));
+            }
+        }
+    }
+}
+
+static void power_task(void *arg)
+{
+    (void)arg;
+    svc_power_participant_t snapshot[LOCK_PWR_MAX_PARTICIPANTS];
+
+    while (1)
+    {
+        vTaskDelay(pdMS_TO_TICKS(SVC_POWER_POLL_PERIOD_MS));
+
+        size_t count = snapshot_participants(snapshot, LOCK_PWR_MAX_PARTICIPANTS);
+        if (any_participant_busy(snapshot, count))
+        {
+            svc_power_touch_activity();
+            continue;
+        }
+
+        int64_t now = esp_timer_get_time();
+        int64_t last_activity = svc_power_get_last_activity_us();
+        if ((now - last_activity) < ((int64_t)s_idle_timeout_sec * 1000000LL))
+        {
+            continue;
+        }
+
+        ESP_LOGI(TAG, "Idle timeout (%lus), preparing light sleep", (unsigned long)s_idle_timeout_sec);
+
+        bool pre_sleep_ok = true;
+        for (size_t i = 0; i < count; i++)
+        {
+            if (snapshot[i].on_pre_sleep != NULL)
+            {
+                esp_err_t err = snapshot[i].on_pre_sleep(snapshot[i].ctx);
+                if (err != ESP_OK)
+                {
+                    ESP_LOGW(TAG, "Participant '%s' aborted sleep (%s)",
+                             snapshot[i].name ? snapshot[i].name : "?", esp_err_to_name(err));
+                    pre_sleep_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if (!pre_sleep_ok)
+        {
+            for (size_t i = 0; i < count; i++)
+            {
+                if (snapshot[i].on_post_wake != NULL)
+                {
+                    snapshot[i].on_post_wake(false, snapshot[i].ctx);
+                }
+            }
+            svc_power_touch_activity();
+            continue;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(SVC_POWER_PRE_SLEEP_SETTLE_MS));
+
+        bool wake_cfg_ok = true;
+        for (size_t i = 0; i < count; i++)
+        {
+            if (snapshot[i].wakeup_gpio == GPIO_NUM_NC)
+            {
+                continue;
+            }
+            esp_err_t err = gpio_intr_disable(snapshot[i].wakeup_gpio);
+            if (err != ESP_OK)
+            {
+                ESP_LOGW(TAG, "gpio_intr_disable(%d) failed: %s",
+                         (int)snapshot[i].wakeup_gpio, esp_err_to_name(err));
+            }
+            err = gpio_wakeup_enable(snapshot[i].wakeup_gpio, snapshot[i].wakeup_level);
+            if (err != ESP_OK)
+            {
+                ESP_LOGE(TAG, "gpio_wakeup_enable(%d) failed: %s",
+                         (int)snapshot[i].wakeup_gpio, esp_err_to_name(err));
+                wake_cfg_ok = false;
+                break;
+            }
+        }
+
+        if (wake_cfg_ok)
+        {
+            esp_err_t err = esp_sleep_enable_gpio_wakeup();
+            if (err != ESP_OK)
+            {
+                ESP_LOGE(TAG, "esp_sleep_enable_gpio_wakeup failed: %s", esp_err_to_name(err));
+                wake_cfg_ok = false;
+            }
+        }
+
+        esp_err_t sleep_err = ESP_ERR_INVALID_STATE;
+        bool pin_active[LOCK_PWR_MAX_PARTICIPANTS] = {false};
+        uint32_t wakeup_mask = 0;
+
+        if (wake_cfg_ok)
+        {
+            bsp_board_gpio_sleep_hold_all(true);
+            sleep_err = esp_light_sleep_start();
+            if (sleep_err == ESP_OK)
+            {
+                wakeup_mask = esp_sleep_get_wakeup_causes();
+                if (wakeup_mask & BIT(ESP_SLEEP_WAKEUP_GPIO))
+                {
+                    /* Sample wakeup pins BEFORE UART logging or releasing holds to catch 8ms IRQ pulses */
+                    for (size_t i = 0; i < count; i++)
+                    {
+                        if (snapshot[i].wakeup_gpio != GPIO_NUM_NC)
+                        {
+                            int expected = (snapshot[i].wakeup_level == GPIO_INTR_HIGH_LEVEL) ? 1 : 0;
+                            pin_active[i] = (gpio_get_level(snapshot[i].wakeup_gpio) == expected);
+                        }
+                    }
+                }
+            }
+            bsp_board_gpio_sleep_hold_all(false);
+            svc_power_touch_activity();
+
+            if (sleep_err == ESP_OK)
+            {
+                ESP_LOGI(TAG, "Woke up from light sleep (cause=0x%08" PRIX32 ")", wakeup_mask);
+                if ((wakeup_mask & BIT(ESP_SLEEP_WAKEUP_GPIO)) == 0U)
+                {
+                    ESP_LOGW(TAG, "Non-GPIO wakeup cause mask=0x%08" PRIX32, wakeup_mask);
+                }
+            }
+            else
+            {
+                ESP_LOGW(TAG, "esp_light_sleep_start aborted: %s", esp_err_to_name(sleep_err));
+            }
+        }
+        else
+        {
+            svc_power_touch_activity();
+        }
+
+        restore_wakeup_pins(snapshot, count);
+
+        for (size_t i = 0; i < count; i++)
+        {
+            if (snapshot[i].on_post_wake != NULL)
+            {
+                snapshot[i].on_post_wake(pin_active[i], snapshot[i].ctx);
+            }
+        }
+    }
+}
+
+esp_err_t svc_power_init(uint32_t idle_timeout_sec)
+{
+    ESP_RETURN_ON_FALSE(idle_timeout_sec > 0, ESP_ERR_INVALID_ARG, TAG, "idle_timeout_sec must be > 0");
+
+    if (s_pwr_mutex == NULL)
+    {
+        s_pwr_mutex = xSemaphoreCreateMutex();
+        ESP_RETURN_ON_FALSE(s_pwr_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Failed to create power mutex");
+    }
+
+    s_idle_timeout_sec = idle_timeout_sec;
+    svc_power_touch_activity();
+
+    if (s_pwr_task == NULL)
+    {
+        BaseType_t ret = xTaskCreate(power_task, "svc_power", LOCK_TASK_STACK_POWER,
+                                     NULL, LOCK_TASK_PRIO_POWER, &s_pwr_task);
+        if (ret != pdPASS)
+        {
+            ESP_LOGE(TAG, "Failed to create svc_power task");
+            vSemaphoreDelete(s_pwr_mutex);
+            s_pwr_mutex = NULL;
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    ESP_LOGI(TAG, "Power service ready (idle timeout=%lus)", (unsigned long)s_idle_timeout_sec);
+    return ESP_OK;
+}
+
+esp_err_t svc_power_register(const svc_power_participant_t *participant)
+{
+    ESP_RETURN_ON_FALSE(participant != NULL, ESP_ERR_INVALID_ARG, TAG, "participant is NULL");
+    ESP_RETURN_ON_FALSE(s_pwr_mutex != NULL, ESP_ERR_INVALID_STATE, TAG, "svc_power not initialized");
+
+    xSemaphoreTake(s_pwr_mutex, portMAX_DELAY);
+    esp_err_t ret = ESP_OK;
+    if (s_participant_count >= LOCK_PWR_MAX_PARTICIPANTS)
+    {
+        ESP_LOGE(TAG, "Participant table full (max=%u)", (unsigned)LOCK_PWR_MAX_PARTICIPANTS);
+        ret = ESP_ERR_NO_MEM;
+    }
+    else
+    {
+        s_participants[s_participant_count++] = *participant;
+        ESP_LOGI(TAG, "Registered sleep participant '%s' (gpio=%d)",
+                 participant->name ? participant->name : "anon", (int)participant->wakeup_gpio);
+    }
+    xSemaphoreGive(s_pwr_mutex);
+    return ret;
+}

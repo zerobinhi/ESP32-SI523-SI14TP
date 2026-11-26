@@ -1,2 +1,8 @@
-idf_component_register(SRCS "main.c" "src/spiffs.c" "src/web_server.c" "src/wifi.c" "src/dns_server.c"
-                       INCLUDE_DIRS "" "src")
+idf_component_register(
+    SRCS "main.c"
+         "net/net_dns.c"
+         "net/net_spiffs.c"
+         "net/net_web_portal.c"
+         "net/net_wifi.c"
+    INCLUDE_DIRS "." "net"
+)

@@ -1,0 +1,220 @@
+/**
+ * @file lock_config.h
+ * @brief Unified compile-time configuration layer backed by Kconfig defaults.
+ *
+ * All hardware pinouts, bus timeouts, protocol capacities, and FreeRTOS task
+ * sizing live here so lower drivers and upper services share one configuration
+ * contract with zero magic numbers or upward dependencies on main.
+ */
+
+#ifndef LOCK_CONFIG_H
+#define LOCK_CONFIG_H
+
+#include "sdkconfig.h"
+
+/* ---------------- Fallback guards for standalone static analysis ---------------- */
+#ifndef CONFIG_LOCK_I2C_PORT
+#define CONFIG_LOCK_I2C_PORT 0
+#endif
+#ifndef CONFIG_LOCK_I2C_SCL_GPIO
+#define CONFIG_LOCK_I2C_SCL_GPIO 7
+#endif
+#ifndef CONFIG_LOCK_I2C_SDA_GPIO
+#define CONFIG_LOCK_I2C_SDA_GPIO 6
+#endif
+#ifndef CONFIG_LOCK_I2C_FREQ_HZ
+#define CONFIG_LOCK_I2C_FREQ_HZ 400000
+#endif
+#ifndef CONFIG_LOCK_I2C_TIMEOUT_MS
+#define CONFIG_LOCK_I2C_TIMEOUT_MS 300
+#endif
+#ifndef CONFIG_LOCK_SI523_I2C_ADDR
+#define CONFIG_LOCK_SI523_I2C_ADDR 0x28
+#endif
+#ifndef CONFIG_LOCK_OLED_I2C_ADDR
+#define CONFIG_LOCK_OLED_I2C_ADDR 0x3C
+#endif
+#ifndef CONFIG_LOCK_SI14TP_I2C_ADDR
+#define CONFIG_LOCK_SI14TP_I2C_ADDR 0x68
+#endif
+#ifndef CONFIG_LOCK_SI523_RST_GPIO
+#define CONFIG_LOCK_SI523_RST_GPIO 10
+#endif
+#ifndef CONFIG_LOCK_SI523_INT_GPIO
+#define CONFIG_LOCK_SI523_INT_GPIO 0
+#endif
+#ifndef CONFIG_LOCK_SI14TP_IIC_EN_GPIO
+#define CONFIG_LOCK_SI14TP_IIC_EN_GPIO 21
+#endif
+#ifndef CONFIG_LOCK_SI14TP_RST_GPIO
+#define CONFIG_LOCK_SI14TP_RST_GPIO 19
+#endif
+#ifndef CONFIG_LOCK_SI14TP_INT_GPIO
+#define CONFIG_LOCK_SI14TP_INT_GPIO 3
+#endif
+#ifndef CONFIG_LOCK_ZW111_UART_PORT
+#define CONFIG_LOCK_ZW111_UART_PORT 1
+#endif
+#ifndef CONFIG_LOCK_ZW111_TX_GPIO
+#define CONFIG_LOCK_ZW111_TX_GPIO 22
+#endif
+#ifndef CONFIG_LOCK_ZW111_RX_GPIO
+#define CONFIG_LOCK_ZW111_RX_GPIO 23
+#endif
+#ifndef CONFIG_LOCK_ZW111_CTL_GPIO
+#define CONFIG_LOCK_ZW111_CTL_GPIO 20
+#endif
+#ifndef CONFIG_LOCK_ZW111_INT_GPIO
+#define CONFIG_LOCK_ZW111_INT_GPIO 2
+#endif
+#ifndef CONFIG_LOCK_BUZZER_CTL_GPIO
+#define CONFIG_LOCK_BUZZER_CTL_GPIO 18
+#endif
+#ifndef CONFIG_LOCK_ACTUATOR_GPIO
+#define CONFIG_LOCK_ACTUATOR_GPIO 11
+#endif
+#ifndef CONFIG_LOCK_MAX_CARDS
+#define CONFIG_LOCK_MAX_CARDS 20
+#endif
+#ifndef CONFIG_LOCK_DEFAULT_PASSCODE
+#define CONFIG_LOCK_DEFAULT_PASSCODE "123456"
+#endif
+#ifndef CONFIG_LOCK_UNLOCK_HOLD_MS
+#define CONFIG_LOCK_UNLOCK_HOLD_MS 1000
+#endif
+#ifndef CONFIG_LOCK_IDLE_SLEEP_SEC
+#define CONFIG_LOCK_IDLE_SLEEP_SEC 120
+#endif
+#ifndef CONFIG_LOCK_DEFAULT_AP_SSID
+#define CONFIG_LOCK_DEFAULT_AP_SSID "ESP32SmartLock"
+#endif
+#ifndef CONFIG_LOCK_DEFAULT_AP_PASS
+#define CONFIG_LOCK_DEFAULT_AP_PASS "12345678"
+#endif
+#ifndef CONFIG_LOCK_AP_CHANNEL
+#define CONFIG_LOCK_AP_CHANNEL 6
+#endif
+#ifndef CONFIG_LOCK_AP_MAX_STA
+#define CONFIG_LOCK_AP_MAX_STA 5
+#endif
+#ifndef CONFIG_APP_PROJECT_VER
+#define CONFIG_APP_PROJECT_VER "2.0.0"
+#endif
+
+/* ---------------- Shared I2C Bus & Peripheral Addresses ---------------- */
+#define LOCK_I2C_PORT                 CONFIG_LOCK_I2C_PORT
+#define LOCK_I2C_SCL_PIN              CONFIG_LOCK_I2C_SCL_GPIO
+#define LOCK_I2C_SDA_PIN              CONFIG_LOCK_I2C_SDA_GPIO
+#define LOCK_I2C_FREQ_HZ              CONFIG_LOCK_I2C_FREQ_HZ
+#define LOCK_I2C_TIMEOUT_MS           CONFIG_LOCK_I2C_TIMEOUT_MS
+#define LOCK_I2C_GLITCH_FILTER_CNT    7
+
+#define LOCK_SI523_I2C_ADDR           CONFIG_LOCK_SI523_I2C_ADDR
+#define LOCK_OLED_I2C_ADDR            CONFIG_LOCK_OLED_I2C_ADDR
+#define LOCK_SI14TP_I2C_ADDR          CONFIG_LOCK_SI14TP_I2C_ADDR
+#define LOCK_SI14TP_I2C_FREQ_HZ       100000U
+
+/* ---------------- Peripheral GPIO Mapping (Hardware Frozen) ---------------- */
+#define LOCK_SI523_RST_PIN            CONFIG_LOCK_SI523_RST_GPIO
+#define LOCK_SI523_INT_PIN            CONFIG_LOCK_SI523_INT_GPIO
+
+#define LOCK_SI14TP_IIC_EN_PIN        CONFIG_LOCK_SI14TP_IIC_EN_GPIO
+#define LOCK_SI14TP_RST_PIN           CONFIG_LOCK_SI14TP_RST_GPIO
+#define LOCK_SI14TP_INT_PIN           CONFIG_LOCK_SI14TP_INT_GPIO
+
+#define LOCK_ZW111_UART_PORT          CONFIG_LOCK_ZW111_UART_PORT
+#define LOCK_ZW111_BAUD_RATE          115200
+#define LOCK_ZW111_TX_PIN             CONFIG_LOCK_ZW111_TX_GPIO /* Module TX -> ESP32 RX */
+#define LOCK_ZW111_RX_PIN             CONFIG_LOCK_ZW111_RX_GPIO /* Module RX -> ESP32 TX */
+#define LOCK_ZW111_CTL_PIN            CONFIG_LOCK_ZW111_CTL_GPIO
+#define LOCK_ZW111_INT_PIN            CONFIG_LOCK_ZW111_INT_GPIO
+#define LOCK_ZW111_MAX_FINGERS        100U
+
+#define LOCK_BUZZER_CTL_PIN           CONFIG_LOCK_BUZZER_CTL_GPIO
+#define LOCK_ACTUATOR_PIN             CONFIG_LOCK_ACTUATOR_GPIO
+
+/* ---------------- Battery ADC & Voltage Divider Parameters ---------------- */
+#define LOCK_BAT_ADC_UNIT             ADC_UNIT_1
+#define LOCK_BAT_ADC_CHANNEL          ADC_CHANNEL_1
+#define LOCK_BAT_ADC_ATTEN            ADC_ATTEN_DB_12
+#define LOCK_BAT_ADC_BITWIDTH         ADC_BITWIDTH_DEFAULT
+#define LOCK_BAT_DIVIDER_R_UPPER_OHM  470000.0f
+#define LOCK_BAT_DIVIDER_R_LOWER_OHM  470000.0f
+#define LOCK_BAT_FULL_MV              4100.0f
+#define LOCK_BAT_TWO_THIRD_MV         3800.0f
+#define LOCK_BAT_ONE_THIRD_MV         3500.0f
+#define LOCK_BAT_SAMPLE_COUNT         8U
+#define LOCK_BAT_POLL_INTERVAL_MS     5000U
+
+/* ---------------- Credential, Power & Portal Limits ---------------- */
+#define LOCK_MAX_CARDS                CONFIG_LOCK_MAX_CARDS
+#define LOCK_CARD_UID_MAX_LEN         10U
+#define LOCK_PASSCODE_LEN             6U
+#define LOCK_DEFAULT_PASSCODE         CONFIG_LOCK_DEFAULT_PASSCODE
+#define LOCK_UNLOCK_HOLD_MS           CONFIG_LOCK_UNLOCK_HOLD_MS
+#define LOCK_IDLE_SLEEP_SEC           CONFIG_LOCK_IDLE_SLEEP_SEC
+#define LOCK_PWR_MAX_PARTICIPANTS     8U
+
+#define LOCK_DEFAULT_AP_SSID          CONFIG_LOCK_DEFAULT_AP_SSID
+#define LOCK_DEFAULT_AP_PASS          CONFIG_LOCK_DEFAULT_AP_PASS
+#define LOCK_AP_CHANNEL               CONFIG_LOCK_AP_CHANNEL
+#define LOCK_AP_MAX_STA               CONFIG_LOCK_AP_MAX_STA
+#define LOCK_AP_MAX_SSID_LEN          31U
+#define LOCK_AP_MIN_PASS_LEN          8U
+#define LOCK_AP_MAX_PASS_LEN          63U
+
+#define LOCK_SPIFFS_BASE_PATH         "/spiffs"
+#define LOCK_SPIFFS_INDEX_PATH        "/spiffs/index.html"
+#define LOCK_SPIFFS_CSS_PATH          "/spiffs/style.css"
+#define LOCK_SPIFFS_FAVICON_PATH      "/spiffs/favicon.ico"
+#define LOCK_SPIFFS_MAX_FILES         5
+#define LOCK_INDEX_HTML_MAX_SIZE      65536U
+
+#define LOCK_WS_RECV_BUFFER_SIZE      256U
+#define LOCK_WS_MAX_CLIENTS           5U
+#define LOCK_HTTP_STREAM_CHUNK_SIZE   1024U
+#define LOCK_HTTP_MAX_SOCKETS         13U
+
+/* ---------------- NVS Namespaces & Keys (Backwards-Compatible) ---------------- */
+#define LOCK_NVS_NS_CARD              "card"
+#define LOCK_NVS_KEY_CARD_COUNT       "count"
+#define LOCK_NVS_KEY_CARD_IDS         "card_ids"
+#define LOCK_NVS_KEY_CARD_RECS        "card_recs"
+
+#define LOCK_NVS_NS_TOUCH             "touch"
+#define LOCK_NVS_KEY_TOUCH_PASSCODE   "touch_password"
+
+#define LOCK_NVS_NS_WIFI              "wifi"
+#define LOCK_NVS_KEY_WIFI_SSID        "wifi_ssid"
+#define LOCK_NVS_KEY_WIFI_PASS        "wifi_pass"
+
+/* ---------------- FreeRTOS Task Stacks & Priorities ---------------- */
+#define LOCK_TASK_STACK_BATTERY       3072U
+#define LOCK_TASK_PRIO_BATTERY        4U
+
+#define LOCK_TASK_STACK_UI            4096U
+#define LOCK_TASK_PRIO_UI             5U
+
+#define LOCK_TASK_STACK_DNS           4096U
+#define LOCK_TASK_PRIO_DNS            5U
+
+#define LOCK_TASK_STACK_POWER         4096U
+#define LOCK_TASK_PRIO_POWER          6U
+
+#define LOCK_TASK_STACK_SI523         6144U
+#define LOCK_TASK_PRIO_SI523          6U
+
+#define LOCK_TASK_STACK_SI14TP        4096U
+#define LOCK_TASK_PRIO_SI14TP         10U
+
+#define LOCK_TASK_STACK_ZW111_MAIN    4096U
+#define LOCK_TASK_PRIO_ZW111_MAIN     10U
+#define LOCK_TASK_STACK_ZW111_UART    6144U
+#define LOCK_TASK_PRIO_ZW111_UART     10U
+
+#define LOCK_TASK_STACK_BUZZER        3072U
+#define LOCK_TASK_PRIO_BUZZER         11U
+
+#define LOCK_TASK_STACK_HTTPD         10240U
+
+#endif /* LOCK_CONFIG_H */

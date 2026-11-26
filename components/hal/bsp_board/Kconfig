@@ -1,0 +1,143 @@
+menu "Smart Lock Board & System Configuration"
+
+    menu "I2C Bus & Device Addresses"
+        config LOCK_I2C_PORT
+            int "I2C Master Port Number"
+            range 0 1
+            default 0
+
+        config LOCK_I2C_SCL_GPIO
+            int "I2C Master SCL GPIO"
+            range 0 30
+            default 7
+
+        config LOCK_I2C_SDA_GPIO
+            int "I2C Master SDA GPIO"
+            range 0 30
+            default 6
+
+        config LOCK_I2C_FREQ_HZ
+            int "I2C Master Clock Frequency (Hz)"
+            range 100000 1000000
+            default 400000
+
+        config LOCK_I2C_TIMEOUT_MS
+            int "I2C Transaction Timeout (ms)"
+            range 50 1000
+            default 300
+
+        config LOCK_SI523_I2C_ADDR
+            hex "Si523 NFC Reader 7-bit I2C Address"
+            default 0x28
+
+        config LOCK_OLED_I2C_ADDR
+            hex "SSD1306 OLED 7-bit I2C Address"
+            default 0x3C
+
+        config LOCK_SI14TP_I2C_ADDR
+            hex "Si14TP Touch Keypad 7-bit I2C Address"
+            default 0x68
+    endmenu
+
+    menu "Peripheral GPIO Pinout"
+        config LOCK_SI523_RST_GPIO
+            int "Si523 RST GPIO"
+            range 0 30
+            default 10
+
+        config LOCK_SI523_INT_GPIO
+            int "Si523 INT GPIO"
+            range 0 30
+            default 0
+
+        config LOCK_SI14TP_IIC_EN_GPIO
+            int "Si14TP I2C Enable GPIO"
+            range 0 30
+            default 21
+
+        config LOCK_SI14TP_RST_GPIO
+            int "Si14TP RST GPIO"
+            range 0 30
+            default 19
+
+        config LOCK_SI14TP_INT_GPIO
+            int "Si14TP INT GPIO"
+            range 0 30
+            default 3
+
+        config LOCK_ZW111_UART_PORT
+            int "ZW111 UART Port Number"
+            range 0 2
+            default 1
+
+        config LOCK_ZW111_TX_GPIO
+            int "ZW111 Module TX -> ESP32 RX GPIO"
+            range 0 30
+            default 22
+
+        config LOCK_ZW111_RX_GPIO
+            int "ZW111 Module RX -> ESP32 TX GPIO"
+            range 0 30
+            default 23
+
+        config LOCK_ZW111_CTL_GPIO
+            int "ZW111 Power Control GPIO (Active-Low)"
+            range 0 30
+            default 20
+
+        config LOCK_ZW111_INT_GPIO
+            int "ZW111 Touch Wakeup INT GPIO"
+            range 0 30
+            default 2
+
+        config LOCK_BUZZER_CTL_GPIO
+            int "Buzzer Control GPIO"
+            range 0 30
+            default 18
+
+        config LOCK_ACTUATOR_GPIO
+            int "Lock Actuator / LED GPIO (Active-Low)"
+            range 0 30
+            default 11
+    endmenu
+
+    menu "Security, Power & Portal Defaults"
+        config LOCK_MAX_CARDS
+            int "Maximum Enrolled RFID Cards"
+            range 1 50
+            default 20
+
+        config LOCK_DEFAULT_PASSCODE
+            string "Default 6-digit Unlock Passcode"
+            default "123456"
+
+        config LOCK_UNLOCK_HOLD_MS
+            int "Door Lock Actuator Hold Open Time (ms)"
+            range 200 5000
+            default 1000
+
+        config LOCK_IDLE_SLEEP_SEC
+            int "Inactivity Light Sleep Timeout (s)"
+            range 15 600
+            default 120
+
+        config LOCK_DEFAULT_AP_SSID
+            string "Captive Portal SoftAP Default SSID"
+            default "ESP32SmartLock"
+
+        config LOCK_DEFAULT_AP_PASS
+            string "Captive Portal SoftAP Default Password"
+            default "12345678"
+
+        config LOCK_AP_CHANNEL
+            int "SoftAP Wi-Fi Channel"
+            range 1 13
+            default 6
+
+        config LOCK_AP_MAX_STA
+            int "SoftAP Max Connected Stations"
+            range 1 10
+            default 5
+    endmenu
+
+endmenu

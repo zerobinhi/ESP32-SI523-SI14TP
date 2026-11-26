@@ -1,107 +1,71 @@
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <nvs_flash.h>
-#include "wifi.h"
-#include "spiffs.h"
-#include "web_server.h"
-#include "zw111.h"
-#include "si523.h"
-#include "oled.h"
-#include "si14tp.h"
-#include "sleep.h"
-#include "battery.h"
-#include "nvs_custom.h"
+/**
+ * @file main.c
+ * @brief Top-level Smart Lock system composition root and dependency wiring.
+ */
+
+#include "app_lock_mgr.h"
+#include "app_ui.h"
+#include "lock_config.h"
+#include "net_spiffs.h"
+#include "net_web_portal.h"
+#include "net_wifi.h"
+#include "svc_power.h"
+#include "svc_storage.h"
+#include <esp_err.h>
+#include <esp_log.h>
 
 static const char *TAG = "main";
 
+static void report_step(const char *name, esp_err_t err)
+{
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "%s initialization failed (%s)", name, esp_err_to_name(err));
+    }
+    else
+    {
+        ESP_LOGI(TAG, "%s initialization succeeded", name);
+    }
+}
+
+static void on_wifi_sta_changed(uint8_t sta_count, void *ctx)
+{
+    (void)ctx;
+    app_ui_update_wifi(sta_count, net_web_portal_get_client_count());
+}
+
+static void on_ws_clients_changed(uint8_t ws_clients, void *ctx)
+{
+    (void)ctx;
+    app_ui_update_wifi(net_wifi_get_sta_count(), ws_clients);
+}
+
+static bool pwr_web_clients_busy(void *ctx)
+{
+    (void)ctx;
+    /* Keep SoftAP awake while any station is associated or WebSocket session is open */
+    return (net_wifi_get_sta_count() > 0U) || net_web_portal_has_clients();
+}
+
 void app_main(void)
 {
-    // initialize NVS
-    if (nvs_custom_init() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "NVS initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "NVS initialization successful");
-    }
+    ESP_LOGI(TAG, "Starting Smart Lock firmware v%s...", CONFIG_APP_PROJECT_VER);
 
-    // initialize system components
-    ESP_LOGI(TAG, "Initializing system components...");
+    report_step("Storage (NVS)", svc_storage_init());
+    report_step("Power Service", svc_power_init(LOCK_IDLE_SLEEP_SEC));
+    report_step("Lock Coordinator", app_lock_mgr_init());
+    report_step("SPIFFS", net_spiffs_init());
+    report_step("Wi-Fi SoftAP + DNS", net_wifi_init_softap(on_wifi_sta_changed, NULL));
+    report_step("Web Portal", net_web_portal_start(on_ws_clients_changed, NULL));
 
-    // initializing oled display
-    if (oled_initialization() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Oled display initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Oled display initialization successful");
-    }
+    app_lock_mgr_register_net_cb(net_web_portal_on_lock_event, NULL);
 
-    // initializing battery monitoring
-    if (battery_init() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Battery monitoring initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Battery monitoring initialization successful");
-    }
+    const svc_power_participant_t web_pwr = {
+        .name = "net_web_portal",
+        .wakeup_gpio = GPIO_NUM_NC,
+        .is_busy = pwr_web_clients_busy,
+    };
+    report_step("Power Web Hook", svc_power_register(&web_pwr));
 
-    // initializing buzzer module
-    if (smart_lock_buzzer_init() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Buzzer module initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Buzzer module initialization successful");
-    }
-
-    // initializing fingerprint module
-    if (fingerprint_initialization() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Fingerprint module initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Fingerprint module initialization successful");
-    }
-
-    // initializing si14tp touch module
-    if (si14tp_initialization() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Si14tp module initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Si14tp module initialization successful");
-    }
-
-    // initializing si523 NFC module
-    if (si523_initialization() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Si523 module initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Si523 module initialization successful");
-    }
-
-    // initializing sleep function
-    if (sleep_initialization() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Sleep function initialization failed");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Sleep function initialization successful");
-    }
-
-    spiffs_init_and_load_webpage();
-    wifi_init_softap();
-    web_server_start();
-
-    ESP_LOGI(TAG, "Smart lock system initialization complete.");
+    ESP_LOGI(TAG, "Smart Lock initialization sequence finished");
 }

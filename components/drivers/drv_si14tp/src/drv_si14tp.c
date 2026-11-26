@@ -1,0 +1,343 @@
+/**
+ * @file drv_si14tp.c
+ * @brief Si14TP capacitive touch keypad hardware driver implementation.
+ */
+
+#include "drv_si14tp.h"
+#include "bsp_board.h"
+#include "lock_config.h"
+#include <driver/gpio.h>
+#include <driver/i2c_master.h>
+#include <esp_check.h>
+#include <esp_log.h>
+#include <esp_rom_sys.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+
+static const char *TAG = "drv_si14tp";
+
+/* Si14TP register map */
+#define SI14_REG_SENSE1    0x02U
+#define SI14_REG_SENSE6    0x07U
+#define SI14_REG_CFIG      0x08U
+#define SI14_REG_CTRL      0x09U
+#define SI14_REG_REFRST1   0x0AU
+#define SI14_REG_REFRST2   0x0BU
+#define SI14_REG_CHHOLD1   0x0CU
+#define SI14_REG_CHHOLD2   0x0DU
+#define SI14_REG_CALHOLD1  0x0EU
+#define SI14_REG_CALHOLD2  0x0FU
+#define SI14_REG_OUT1      0x10U
+#define SI14_REG_SENSE7    0x22U
+
+/* Low-sensitivity anti-crosstalk threshold nibble (HL=0, M=111) matching Si14TCH_Init */
+#define SI14_SENS_DEFAULT            0x77U
+#define SI14_CTRL_SOFT_RESET_AUTO    0x0FU
+#define SI14_CTRL_AUTO_SLEEP_ENABLE  0x07U
+#define SI14_CFIG_DEFAULT            0x1BU
+#define SI14_SELF_TEST_PATTERN       0xAAU
+
+#define SI14_RST_PULSE_LOW_US        1000U
+#define SI14_RST_PULSE_HIGH_US       2000U
+#define SI14_IIC_EN_SETTLE_US        1000U
+#define SI14_IIC_WAKE_SETTLE_US      2000U
+#define SI14_INIT_SETTLE_MS          140U /* TCAL typical 120ms @ 3.3V (Datasheet Sec 7.2) */
+#define SI14_RESET_SETTLE_MS         10U
+#define SI14_CHHOLD1_UNUSED_MASK     0x01U /* Ch1 unused -> disable sensing & calibration */
+#define SI14_CHHOLD2_UNUSED_MASK     0x20U /* Ch14 unused -> disable sensing & calibration */
+#define SI14_KEY_CHAN_COUNT          14U
+#define SI14_KEY_MAP_COUNT           15U
+
+static SemaphoreHandle_t s_irq_sem = NULL;
+static i2c_master_dev_handle_t s_i2c_dev = NULL;
+static TaskHandle_t s_scan_task = NULL;
+static bool s_isr_attached = false;
+
+static drv_si14tp_key_cb_t s_key_cb = NULL;
+static void *s_key_ctx = NULL;
+
+/* Channel index 1..14 -> keypad character (0 = unused channel) */
+static const char k_key_map[SI14_KEY_MAP_COUNT] = {
+    0, 0, '5', '2', '8', '3', '6', '9', '#', '0', '*', '7', '4', '1', 0};
+
+static void IRAM_ATTR si14tp_isr_handler(void *arg)
+{
+    (void)arg;
+    BaseType_t higher_woken = pdFALSE;
+    if (s_irq_sem != NULL)
+    {
+        xSemaphoreGiveFromISR(s_irq_sem, &higher_woken);
+        portYIELD_FROM_ISR(higher_woken);
+    }
+}
+
+static esp_err_t write_reg(uint8_t reg, uint8_t data)
+{
+    ESP_RETURN_ON_FALSE(s_i2c_dev != NULL, ESP_ERR_INVALID_STATE, TAG, "I2C dev NULL");
+    uint8_t buf[2] = {reg, data};
+    esp_err_t err = i2c_master_transmit(s_i2c_dev, buf, sizeof(buf), LOCK_I2C_TIMEOUT_MS);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "write reg 0x%02X failed: %s", reg, esp_err_to_name(err));
+    }
+    return err;
+}
+
+static esp_err_t read_reg(uint8_t reg, uint8_t *data)
+{
+    ESP_RETURN_ON_FALSE(s_i2c_dev != NULL && data != NULL, ESP_ERR_INVALID_STATE, TAG, "Invalid read_reg state");
+    esp_err_t err = i2c_master_transmit_receive(s_i2c_dev, &reg, 1, data, 1, LOCK_I2C_TIMEOUT_MS);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "read reg 0x%02X failed: %s", reg, esp_err_to_name(err));
+    }
+    return err;
+}
+
+static void hardware_reset(void)
+{
+    (void)bsp_board_gpio_set(LOCK_SI14TP_RST_PIN, false);
+    esp_rom_delay_us(SI14_RST_PULSE_LOW_US);
+
+    (void)bsp_board_gpio_set(LOCK_SI14TP_RST_PIN, true);
+    esp_rom_delay_us(SI14_RST_PULSE_HIGH_US);
+
+    (void)bsp_board_gpio_set(LOCK_SI14TP_RST_PIN, false);
+    esp_rom_delay_us(SI14_RST_PULSE_LOW_US);
+}
+
+static bool probe_device(void)
+{
+    uint8_t temp = 0;
+    (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, false);
+    esp_rom_delay_us(SI14_IIC_EN_SETTLE_US);
+
+    esp_err_t wr = write_reg(SI14_REG_SENSE1, SI14_SELF_TEST_PATTERN);
+    esp_err_t rd = (wr == ESP_OK) ? read_reg(SI14_REG_SENSE1, &temp) : wr;
+    bool ok = (wr == ESP_OK && rd == ESP_OK && temp == SI14_SELF_TEST_PATTERN);
+    if (ok)
+    {
+        (void)write_reg(SI14_REG_SENSE1, SI14_SENS_DEFAULT);
+    }
+
+    (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, true);
+    return ok;
+}
+
+static esp_err_t configure_chip_registers(void)
+{
+    esp_err_t ret = bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, false);
+    if (ret != ESP_OK)
+    {
+        return ret;
+    }
+    esp_rom_delay_us(SI14_IIC_EN_SETTLE_US);
+
+    /* Official Si14TCH init sequence: reset, enable auto-sleep, apply sensitivity & hold masks */
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CTRL, SI14_CTRL_SOFT_RESET_AUTO), disable_i2c, TAG, "CTRL reset failed");
+    vTaskDelay(pdMS_TO_TICKS(SI14_RESET_SETTLE_MS));
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CTRL, SI14_CTRL_AUTO_SLEEP_ENABLE), disable_i2c, TAG, "CTRL mode failed");
+    vTaskDelay(pdMS_TO_TICKS(SI14_RESET_SETTLE_MS));
+
+    for (uint8_t reg = SI14_REG_SENSE1; reg <= SI14_REG_SENSE6; reg++)
+    {
+        ESP_GOTO_ON_ERROR(write_reg(reg, SI14_SENS_DEFAULT), disable_i2c, TAG, "SENSE reg failed");
+    }
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_SENSE7, SI14_SENS_DEFAULT), disable_i2c, TAG, "SENSE7 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CFIG, SI14_CFIG_DEFAULT), disable_i2c, TAG, "CFIG failed");
+
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CHHOLD1, SI14_CHHOLD1_UNUSED_MASK), disable_i2c, TAG, "CHHOLD1 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CHHOLD2, SI14_CHHOLD2_UNUSED_MASK), disable_i2c, TAG, "CHHOLD2 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CALHOLD1, 0x00U), disable_i2c, TAG, "CALHOLD1 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CALHOLD2, 0x00U), disable_i2c, TAG, "CALHOLD2 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST1, 0x00), disable_i2c, TAG, "REFRST1 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST2, 0x00), disable_i2c, TAG, "REFRST2 failed");
+
+    vTaskDelay(pdMS_TO_TICKS(SI14_INIT_SETTLE_MS));
+
+disable_i2c:
+    (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, true);
+    return ret;
+}
+
+static int scan_active_channel(void)
+{
+    uint8_t buf[4] = {0};
+    bool ok = true;
+
+    (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, false);
+    /* Wait briefly after waking I2C interface to avoid reading stale output latch */
+    esp_rom_delay_us(SI14_IIC_WAKE_SETTLE_US);
+
+    for (uint8_t r = 0; r < sizeof(buf); r++)
+    {
+        if (read_reg((uint8_t)(SI14_REG_OUT1 + r), &buf[r]) != ESP_OK)
+        {
+            ok = false;
+            break;
+        }
+    }
+
+    (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, true);
+    if (!ok)
+    {
+        return 0;
+    }
+
+    /* Output registers pack 4 channels per byte x 2 bits; 0x03 denotes active touch */
+    for (int i = 0; i < 4; i++)
+    {
+        for (int j = 0; j < 4; j++)
+        {
+            int key = i * 4 + j + 1;
+            if (key > (int)SI14_KEY_CHAN_COUNT)
+            {
+                return 0;
+            }
+            if (((buf[i] >> (j * 2)) & 0x03U) == 0x03U && k_key_map[key] != 0)
+            {
+                return key;
+            }
+        }
+    }
+    return 0;
+}
+
+static void si14tp_task(void *arg)
+{
+    (void)arg;
+    esp_err_t err = gpio_intr_enable(LOCK_SI14TP_INT_PIN);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to enable INT pin: %s", esp_err_to_name(err));
+    }
+
+    while (1)
+    {
+        if (xSemaphoreTake(s_irq_sem, portMAX_DELAY) != pdTRUE)
+        {
+            continue;
+        }
+
+        int key_idx = scan_active_channel();
+        /* Datasheet 10.7: INT pulse lasts ~8ms; flush trailing glitch inside sampling window */
+        xSemaphoreTake(s_irq_sem, 0);
+
+        if (key_idx <= 0 || key_idx >= (int)SI14_KEY_MAP_COUNT)
+        {
+            continue;
+        }
+
+        char ch = k_key_map[key_idx];
+        if (ch == 0)
+        {
+            continue;
+        }
+
+        ESP_LOGD(TAG, "Touch key scanned: %c (ch=%d)", ch, key_idx);
+        if (s_key_cb != NULL)
+        {
+            s_key_cb(ch, s_key_ctx);
+        }
+    }
+}
+
+esp_err_t drv_si14tp_init(drv_si14tp_key_cb_t cb, void *user_ctx)
+{
+    if (s_scan_task != NULL)
+    {
+        return ESP_OK;
+    }
+
+    s_key_cb = cb;
+    s_key_ctx = user_ctx;
+
+    esp_err_t ret = ESP_OK;
+    s_irq_sem = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_irq_sem != NULL, ESP_ERR_NO_MEM, TAG, "IRQ semaphore alloc failed");
+
+    i2c_master_bus_handle_t bus = NULL;
+    ESP_GOTO_ON_ERROR(bsp_board_i2c_bus_get(&bus), cleanup, TAG, "I2C bus get failed");
+
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = LOCK_SI14TP_I2C_ADDR,
+        .scl_speed_hz = LOCK_SI14TP_I2C_FREQ_HZ,
+    };
+    ESP_GOTO_ON_ERROR(i2c_master_bus_add_device(bus, &dev_cfg, &s_i2c_dev),
+                      cleanup, TAG, "Add I2C device failed");
+
+    ESP_GOTO_ON_ERROR(bsp_board_gpio_config_output(LOCK_SI14TP_RST_PIN, false, false),
+                      cleanup, TAG, "RST GPIO config failed");
+    ESP_GOTO_ON_ERROR(bsp_board_gpio_config_output(LOCK_SI14TP_IIC_EN_PIN, false, true),
+                      cleanup, TAG, "IIC_EN GPIO config failed");
+    ESP_GOTO_ON_ERROR(bsp_board_gpio_config_input(LOCK_SI14TP_INT_PIN, true, false, GPIO_INTR_NEGEDGE),
+                      cleanup, TAG, "INT GPIO config failed");
+
+    ESP_GOTO_ON_ERROR(bsp_board_gpio_isr_ensure(), cleanup, TAG, "GPIO ISR install failed");
+    ESP_GOTO_ON_ERROR(gpio_isr_handler_add(LOCK_SI14TP_INT_PIN, si14tp_isr_handler, NULL),
+                      cleanup, TAG, "Add ISR handler failed");
+    s_isr_attached = true;
+    ESP_GOTO_ON_ERROR(gpio_intr_disable(LOCK_SI14TP_INT_PIN), cleanup, TAG, "Disable INT failed");
+
+    hardware_reset();
+    vTaskDelay(pdMS_TO_TICKS(SI14_RESET_SETTLE_MS));
+
+    if (!probe_device())
+    {
+        ESP_LOGW(TAG, "Si14TP probe check failed, continuing register configuration");
+    }
+    ESP_GOTO_ON_ERROR(configure_chip_registers(), cleanup, TAG, "Si14TP register config failed");
+
+    if (xTaskCreate(si14tp_task, "drv_si14tp", LOCK_TASK_STACK_SI14TP,
+                    NULL, LOCK_TASK_PRIO_SI14TP, &s_scan_task) != pdPASS)
+    {
+        ESP_LOGE(TAG, "Failed to create drv_si14tp task");
+        ret = ESP_ERR_NO_MEM;
+        goto cleanup;
+    }
+
+    ESP_LOGI(TAG, "Si14TP touch driver initialized");
+    return ESP_OK;
+
+cleanup:
+    (void)drv_si14tp_deinit();
+    return ret;
+}
+
+esp_err_t drv_si14tp_deinit(void)
+{
+    if (s_scan_task != NULL)
+    {
+        vTaskDelete(s_scan_task);
+        s_scan_task = NULL;
+    }
+    if (s_isr_attached)
+    {
+        (void)gpio_intr_disable(LOCK_SI14TP_INT_PIN);
+        (void)gpio_isr_handler_remove(LOCK_SI14TP_INT_PIN);
+        s_isr_attached = false;
+    }
+    if (s_i2c_dev != NULL)
+    {
+        (void)i2c_master_bus_rm_device(s_i2c_dev);
+        s_i2c_dev = NULL;
+    }
+    if (s_irq_sem != NULL)
+    {
+        vSemaphoreDelete(s_irq_sem);
+        s_irq_sem = NULL;
+    }
+    s_key_cb = NULL;
+    s_key_ctx = NULL;
+    return ESP_OK;
+}
+
+void drv_si14tp_notify_wakeup(void)
+{
+    if (s_irq_sem != NULL)
+    {
+        xSemaphoreGive(s_irq_sem);
+    }
+}
