@@ -70,13 +70,13 @@ menu "Smart Lock Board & System Configuration"
             range 0 2
             default 1
 
-        config LOCK_ZW111_TX_GPIO
-            int "ZW111 Module TX -> ESP32 RX GPIO"
+        config LOCK_ZW111_UART_RX_GPIO
+            int "ESP32 UART RX GPIO (connects to ZW111 Module TX)"
             range 0 30
             default 22
 
-        config LOCK_ZW111_RX_GPIO
-            int "ZW111 Module RX -> ESP32 TX GPIO"
+        config LOCK_ZW111_UART_TX_GPIO
+            int "ESP32 UART TX GPIO (connects to ZW111 Module RX)"
             range 0 30
             default 23
 
@@ -104,8 +104,8 @@ menu "Smart Lock Board & System Configuration"
     menu "Security, Power & Portal Defaults"
         config LOCK_MAX_CARDS
             int "Maximum Enrolled RFID Cards"
-            range 1 50
-            default 20
+            range 1 64
+            default 32
 
         config LOCK_DEFAULT_PASSCODE
             string "Default 6-digit Unlock Passcode"

@@ -51,6 +51,24 @@ static const uint8_t k_frame_header[2] = {0xEFU, 0x01U};
 #define ZW111_VERIFY_ID_ALL           0xFFFFU
 #define ZW111_INDEX_PKT_MIN_LEN       44U /* 9B header + 1B code + 32B index + 2B checksum */
 
+/* Datasheet Sec 3.3.2.1 / 3.3.2.3 option bitmasks & confirmation codes */
+#define ZW111_ENROLL_OPT_LED_OFF      (1U << 0) /* Turn LED off after capture */
+#define ZW111_ENROLL_OPT_NO_DUP       (1U << 4) /* Reject duplicate template */
+#define ZW111_IDENTIFY_OPT_LED_OFF    (1U << 0)
+
+#define ZW111_ACK_OK                  0x00U
+#define ZW111_ACK_LIB_FULL            0x1FU
+#define ZW111_ACK_LIB_EMPTY           0x24U
+#define ZW111_ACK_TIMEOUT             0x26U
+#define ZW111_ACK_DUP_FINGER          0x27U
+
+#define ZW111_STEP_CMD_ACK            0x00U
+#define ZW111_STEP_CAPTURE            0x01U
+#define ZW111_STEP_GEN_CHAR           0x02U
+#define ZW111_STEP_LIFT_FINGER        0x03U
+#define ZW111_STEP_IDENTIFY           0x05U
+#define ZW111_STEP_REG_MODEL          0x06U
+
 #define ZW111_NOTIFY_TOUCH_BIT        (1UL << 0)
 #define ZW111_NOTIFY_SLEEP_TMR_BIT    (1UL << 1)
 #define ZW111_NOTIFY_ALL_BITS         (ZW111_NOTIFY_TOUCH_BIT | ZW111_NOTIFY_SLEEP_TMR_BIT)
@@ -65,6 +83,15 @@ typedef enum
     ZW111_STATE_CANCEL,
     ZW111_STATE_SLEEP,
 } zw111_state_t;
+
+typedef enum
+{
+    ZW111_OP_NONE = 0,
+    ZW111_OP_ENROLL,
+    ZW111_OP_CANCEL_ENROLL,
+    ZW111_OP_DELETE,
+    ZW111_OP_CLEAR_ALL,
+} zw111_pending_op_t;
 
 typedef struct
 {
@@ -98,10 +125,7 @@ static bool s_baud_locked = false;
 static bool s_baud_retry_used = false;
 static bool s_boot_byte_seen = false;
 static int64_t s_power_on_us = 0;
-static bool s_ready_add = false;
-static bool s_cancel_add = false;
-static bool s_ready_del = false;
-static bool s_ready_clear = false;
+static zw111_pending_op_t s_pending_op = ZW111_OP_NONE;
 static uint8_t s_delete_id = 0;
 static uint8_t s_enroll_target_id = 0xFFU;
 
@@ -160,12 +184,9 @@ static void set_enroll_done_evt(zw111_pending_evt_t *out, drv_zw111_enroll_statu
     out->evt.enroll.finger_id = id;
 }
 
-static void clear_pending_flags_locked(void)
+static void clear_pending_op_locked(void)
 {
-    s_ready_add = false;
-    s_cancel_add = false;
-    s_ready_del = false;
-    s_ready_clear = false;
+    s_pending_op = ZW111_OP_NONE;
 }
 
 static void collect_abort_event_locked(zw111_pending_evt_t *out)
@@ -175,18 +196,19 @@ static void collect_abort_event_locked(zw111_pending_evt_t *out)
         return;
     }
     out->valid = false;
-    if ((s_ready_add || s_dev.state == ZW111_STATE_ENROLL) && !s_cancel_add)
+    if (s_pending_op == ZW111_OP_ENROLL ||
+        (s_dev.state == ZW111_STATE_ENROLL && s_pending_op != ZW111_OP_CANCEL_ENROLL))
     {
         set_enroll_done_evt(out, DRV_ZW111_ENROLL_FAIL, -1);
     }
-    else if (s_ready_del && !s_ready_clear)
+    else if (s_pending_op == ZW111_OP_DELETE)
     {
         out->valid = true;
         out->evt.type = DRV_ZW111_EVT_DELETE_DONE;
         out->evt.manage.success = false;
         out->evt.manage.finger_id = (int16_t)s_delete_id;
     }
-    else if (s_ready_clear && !s_ready_del)
+    else if (s_pending_op == ZW111_OP_CLEAR_ALL)
     {
         out->valid = true;
         out->evt.type = DRV_ZW111_EVT_CLEAR_DONE;
@@ -284,8 +306,8 @@ static esp_err_t send_cmd(uint8_t cmd, const uint8_t *params, uint16_t param_len
 
 static esp_err_t cmd_auto_enroll(uint16_t id, uint8_t times)
 {
-    /* bit4=1 forbid duplicate finger, bit5=0 require lifting finger between presses */
-    uint16_t param = (1U << 4);
+    /* bit0=1 turn LED off after capture, bit4=1 forbid duplicates, bit5=0 require finger lift */
+    uint16_t param = (uint16_t)(ZW111_ENROLL_OPT_LED_OFF | ZW111_ENROLL_OPT_NO_DUP);
     uint8_t payload[5] = {
         (uint8_t)(id >> 8), (uint8_t)(id & 0xFFU), times,
         (uint8_t)(param >> 8), (uint8_t)(param & 0xFFU),
@@ -295,8 +317,10 @@ static esp_err_t cmd_auto_enroll(uint16_t id, uint8_t times)
 
 static esp_err_t cmd_auto_identify(uint16_t id, uint8_t score_level)
 {
+    uint16_t param = ZW111_IDENTIFY_OPT_LED_OFF;
     uint8_t payload[5] = {
-        score_level, (uint8_t)(id >> 8), (uint8_t)(id & 0xFFU), 0x00U, 0x00U,
+        score_level, (uint8_t)(id >> 8), (uint8_t)(id & 0xFFU),
+        (uint8_t)(param >> 8), (uint8_t)(param & 0xFFU),
     };
     return send_cmd(ZW111_CMD_AUTO_IDENTIFY, payload, sizeof(payload));
 }
@@ -427,7 +451,7 @@ static esp_err_t init_uart(void)
     esp_err_t ret = uart_param_config(LOCK_ZW111_UART_PORT, &cfg);
     if (ret == ESP_OK)
     {
-        ret = uart_set_pin(LOCK_ZW111_UART_PORT, LOCK_ZW111_RX_PIN, LOCK_ZW111_TX_PIN,
+        ret = uart_set_pin(LOCK_ZW111_UART_PORT, LOCK_ZW111_UART_TX_PIN, LOCK_ZW111_UART_RX_PIN,
                            UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     }
     if (ret != ESP_OK)
@@ -578,14 +602,14 @@ static void start_enroll_locked(zw111_pending_evt_t *out)
     if (s_enroll_target_id >= DRV_ZW111_MAX_FINGERS)
     {
         ESP_LOGW(TAG, "Fingerprint library full");
-        clear_pending_flags_locked();
+        clear_pending_op_locked();
         set_enroll_done_evt(out, DRV_ZW111_ENROLL_FULL, -1);
         request_sleep_locked();
         return;
     }
 
     s_dev.state = ZW111_STATE_ENROLL;
-    ESP_LOGI(TAG, "Starting enrollment slot=%u", s_enroll_target_id);
+    ESP_LOGI(TAG, "Starting enrollment (slot=%u)", s_enroll_target_id);
     if (cmd_auto_enroll(s_enroll_target_id, DRV_ZW111_ENROLL_STEPS) != ESP_OK)
     {
         set_enroll_done_evt(out, DRV_ZW111_ENROLL_FAIL, -1);
@@ -608,9 +632,9 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
 
     if (s_dev.state == ZW111_STATE_SLEEP && len == 12U)
     {
-        if (pkt[9] != 0x00U)
+        if (pkt[9] != ZW111_ACK_OK)
         {
-            ESP_LOGW(TAG, "Sleep cmd code=0x%02X, forcing power off", pkt[9]);
+            ESP_LOGW(TAG, "Sleep cmd rejected (code=0x%02X), forcing power off", pkt[9]);
         }
         power_off_hw_locked();
         s_uart_task = NULL;
@@ -625,73 +649,72 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
             return;
         }
         s_dev.busy = false;
-        if (pkt[9] != 0x00U)
+        if (pkt[9] != ZW111_ACK_OK)
         {
-            ESP_LOGW(TAG, "Cancel rejected (0x%02X)", pkt[9]);
-            clear_pending_flags_locked();
+            ESP_LOGW(TAG, "Cancel rejected (code=0x%02X)", pkt[9]);
+            clear_pending_op_locked();
             request_sleep_locked();
             return;
         }
 
-        if (s_ready_add)
+        zw111_pending_op_t op = s_pending_op;
+        switch (op)
         {
-            s_ready_add = false;
+        case ZW111_OP_ENROLL:
+            clear_pending_op_locked();
             start_enroll_locked(out);
-        }
-        else if (s_cancel_add)
-        {
-            s_cancel_add = false;
+            break;
+        case ZW111_OP_CANCEL_ENROLL:
+            clear_pending_op_locked();
             request_sleep_locked();
-        }
-        else if (s_ready_del && !s_ready_clear)
-        {
+            break;
+        case ZW111_OP_DELETE:
             s_dev.state = ZW111_STATE_DELETE;
             if (cmd_delete_char(s_delete_id, 1) != ESP_OK)
             {
-                s_ready_del = false;
+                clear_pending_op_locked();
                 out->valid = true;
                 out->evt.type = DRV_ZW111_EVT_DELETE_DONE;
                 out->evt.manage.success = false;
                 out->evt.manage.finger_id = (int16_t)s_delete_id;
                 request_sleep_locked();
             }
-        }
-        else if (s_ready_clear && !s_ready_del)
-        {
+            break;
+        case ZW111_OP_CLEAR_ALL:
             s_dev.state = ZW111_STATE_DELETE;
             if (send_cmd(ZW111_CMD_EMPTY, NULL, 0) != ESP_OK)
             {
-                s_ready_clear = false;
+                clear_pending_op_locked();
                 out->valid = true;
                 out->evt.type = DRV_ZW111_EVT_CLEAR_DONE;
                 out->evt.manage.success = false;
                 out->evt.manage.finger_id = -1;
                 request_sleep_locked();
             }
-        }
-        else
-        {
+            break;
+        default:
             request_sleep_locked();
+            break;
         }
         return;
     }
 
     if (s_dev.state == ZW111_STATE_VERIFY && len == 17U)
     {
-        if (pkt[10] == 0x00U)
+        if (pkt[10] == ZW111_STEP_CMD_ACK)
         {
             s_dev.busy = false;
-            if (pkt[9] == 0x00U)
+            if (pkt[9] == ZW111_ACK_OK)
             {
                 /* Instruction valid; capture & search running inside module */
             }
-            else if (pkt[9] == 0x26U)
+            else if (pkt[9] == ZW111_ACK_TIMEOUT)
             {
                 out->valid = true;
                 out->evt.type = DRV_ZW111_EVT_VERIFY_TIMEOUT;
                 request_sleep_locked();
             }
-            else if (pkt[9] == 0x24U)
+            else if (pkt[9] == ZW111_ACK_LIB_EMPTY)
             {
                 ESP_LOGW(TAG, "Verify failed: template library empty");
                 out->valid = true;
@@ -709,26 +732,26 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
                 request_sleep_locked();
             }
         }
-        else if (pkt[10] == 0x01U)
+        else if (pkt[10] == ZW111_STEP_CAPTURE)
         {
-            if (pkt[9] == 0x26U)
+            if (pkt[9] == ZW111_ACK_TIMEOUT)
             {
                 s_dev.busy = false;
                 out->valid = true;
                 out->evt.type = DRV_ZW111_EVT_VERIFY_TIMEOUT;
                 request_sleep_locked();
             }
-            else if (pkt[9] != 0x00U)
+            else if (pkt[9] != ZW111_ACK_OK)
             {
                 /* Datasheet Sec 3.3.2.3 step 4: transient capture warnings wait for next sample */
                 s_dev.busy = false;
                 ESP_LOGD(TAG, "Verify capture warning (code=0x%02X), waiting retry", pkt[9]);
             }
         }
-        else if (pkt[10] == 0x05U)
+        else if (pkt[10] == ZW111_STEP_IDENTIFY)
         {
             s_dev.busy = false;
-            bool matched = (pkt[9] == 0x00U);
+            bool matched = (pkt[9] == ZW111_ACK_OK);
             out->valid = true;
             out->evt.type = DRV_ZW111_EVT_VERIFY_RESULT;
             out->evt.verify.matched = matched;
@@ -752,7 +775,7 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
     {
         s_dev.busy = false;
         s_baud_locked = true;
-        if (pkt[9] == 0x00U)
+        if (pkt[9] == ZW111_ACK_OK)
         {
             parse_index_table_locked(pkt, len);
             out->valid = true;
@@ -770,27 +793,27 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
 
     if (s_dev.state == ZW111_STATE_ENROLL && len == 14U)
     {
-        if (pkt[10] == 0x00U && pkt[11] == 0x00U)
+        if (pkt[10] == ZW111_STEP_CMD_ACK && pkt[11] == 0x00U)
         {
             s_dev.busy = false;
-            if (pkt[9] != 0x00U)
+            if (pkt[9] != ZW111_ACK_OK)
             {
-                set_enroll_done_evt(out, (pkt[9] == 0x1FU) ? DRV_ZW111_ENROLL_FULL : DRV_ZW111_ENROLL_FAIL, -1);
+                set_enroll_done_evt(out, (pkt[9] == ZW111_ACK_LIB_FULL) ? DRV_ZW111_ENROLL_FULL : DRV_ZW111_ENROLL_FAIL, -1);
                 request_sleep_locked();
             }
             return;
         }
-        if (pkt[10] == 0x05U && pkt[9] == 0x27U)
+        if (pkt[10] == ZW111_STEP_IDENTIFY && pkt[9] == ZW111_ACK_DUP_FINGER)
         {
             s_dev.busy = false;
             set_enroll_done_evt(out, DRV_ZW111_ENROLL_EXISTS, -1);
             request_sleep_locked();
             return;
         }
-        if (pkt[10] == 0x06U && pkt[11] == 0xF2U)
+        if (pkt[10] == ZW111_STEP_REG_MODEL && pkt[11] == 0xF2U)
         {
             s_dev.busy = false;
-            if (pkt[9] == 0x00U)
+            if (pkt[9] == ZW111_ACK_OK)
             {
                 insert_finger_id_locked(s_enroll_target_id);
                 set_enroll_done_evt(out, DRV_ZW111_ENROLL_OK, (int16_t)s_enroll_target_id);
@@ -803,8 +826,9 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
             return;
         }
 
-        /* Non-timeout intermediate retry warnings (pkt[10]==01/02/03) preserve finger-lift loop */
-        if ((pkt[10] == 0x01U || pkt[10] == 0x02U || pkt[10] == 0x03U) && pkt[9] != 0x00U && pkt[9] != 0x26U)
+        /* Non-timeout intermediate retry warnings (pkt[10]=01/02/03) preserve finger-lift loop */
+        if ((pkt[10] == ZW111_STEP_CAPTURE || pkt[10] == ZW111_STEP_GEN_CHAR || pkt[10] == ZW111_STEP_LIFT_FINGER) &&
+            pkt[9] != ZW111_ACK_OK && pkt[9] != ZW111_ACK_TIMEOUT)
         {
             s_dev.busy = false;
             out->valid = true;
@@ -815,13 +839,13 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
             return;
         }
 
-        if (pkt[9] != 0x00U)
+        if (pkt[9] != ZW111_ACK_OK)
         {
             s_dev.busy = false;
             set_enroll_done_evt(out, DRV_ZW111_ENROLL_FAIL, -1);
             request_sleep_locked();
         }
-        else if (pkt[10] == 0x02U && pkt[11] >= 1U && pkt[11] <= DRV_ZW111_ENROLL_STEPS)
+        else if (pkt[10] == ZW111_STEP_GEN_CHAR && pkt[11] >= 1U && pkt[11] <= DRV_ZW111_ENROLL_STEPS)
         {
             s_dev.busy = false;
             out->valid = true;
@@ -830,16 +854,23 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
             out->evt.enroll.total_steps = DRV_ZW111_ENROLL_STEPS;
             out->evt.enroll.finger_id = (int16_t)s_enroll_target_id;
         }
+        else if (pkt[10] == ZW111_STEP_LIFT_FINGER)
+        {
+            /* Datasheet Sec 3.3.2.1 step 4: finger lifted cleanly; wait for next capture */
+            s_dev.busy = false;
+            ESP_LOGD(TAG, "Enroll step %u finger lifted", pkt[11]);
+        }
         return;
     }
 
     if (s_dev.state == ZW111_STATE_DELETE && len == 12U)
     {
         s_dev.busy = false;
-        bool ok = (pkt[9] == 0x00U);
-        if (!s_ready_del && s_ready_clear)
+        bool ok = (pkt[9] == ZW111_ACK_OK);
+        zw111_pending_op_t op = s_pending_op;
+        clear_pending_op_locked();
+        if (op == ZW111_OP_CLEAR_ALL)
         {
-            s_ready_clear = false;
             if (ok)
             {
                 memset(s_dev.finger_ids, 0xFF, sizeof(s_dev.finger_ids));
@@ -850,9 +881,8 @@ static void handle_packet_locked(const uint8_t *pkt, uint16_t len, bool *exit_ta
             out->evt.manage.success = ok;
             out->evt.manage.finger_id = -1;
         }
-        else if (s_ready_del && !s_ready_clear)
+        else if (op == ZW111_OP_DELETE)
         {
-            s_ready_del = false;
             bool deleted = ok && remove_finger_id_locked(s_delete_id);
             out->valid = true;
             out->evt.type = DRV_ZW111_EVT_DELETE_DONE;
@@ -868,24 +898,24 @@ static void on_boot_ready_locked(zw111_pending_evt_t *out)
     ESP_LOGI(TAG, "Boot handshake complete (state=%s)", state_name(s_dev.state));
     out->valid = false;
 
-    if (s_cancel_add)
+    if (s_pending_op == ZW111_OP_CANCEL_ENROLL)
     {
-        clear_pending_flags_locked();
+        clear_pending_op_locked();
         request_sleep_locked();
         return;
     }
-    if (s_ready_add || s_dev.state == ZW111_STATE_ENROLL)
+    if (s_pending_op == ZW111_OP_ENROLL || s_dev.state == ZW111_STATE_ENROLL)
     {
-        s_ready_add = false;
+        clear_pending_op_locked();
         start_enroll_locked(out);
         return;
     }
-    if (s_ready_del && !s_ready_clear)
+    if (s_pending_op == ZW111_OP_DELETE)
     {
         s_dev.state = ZW111_STATE_DELETE;
         if (cmd_delete_char(s_delete_id, 1) != ESP_OK)
         {
-            s_ready_del = false;
+            clear_pending_op_locked();
             out->valid = true;
             out->evt.type = DRV_ZW111_EVT_DELETE_DONE;
             out->evt.manage.success = false;
@@ -894,12 +924,12 @@ static void on_boot_ready_locked(zw111_pending_evt_t *out)
         }
         return;
     }
-    if (!s_ready_del && s_ready_clear)
+    if (s_pending_op == ZW111_OP_CLEAR_ALL)
     {
         s_dev.state = ZW111_STATE_DELETE;
         if (send_cmd(ZW111_CMD_EMPTY, NULL, 0) != ESP_OK)
         {
-            s_ready_clear = false;
+            clear_pending_op_locked();
             out->valid = true;
             out->evt.type = DRV_ZW111_EVT_CLEAR_DONE;
             out->evt.manage.success = false;
@@ -985,7 +1015,7 @@ static void uart_task(void *arg)
             if (!retry_baud)
             {
                 collect_abort_event_locked(&abort_evt);
-                clear_pending_flags_locked();
+                clear_pending_op_locked();
             }
             power_off_hw_locked();
             s_uart_task = NULL;
@@ -1128,7 +1158,7 @@ static void uart_task(void *arg)
                                 return;
                             }
                             collect_abort_event_locked(&pkt_evt);
-                            clear_pending_flags_locked();
+                            clear_pending_op_locked();
                             power_off_hw_locked();
                             s_uart_task = NULL;
                             exit_task = true;
@@ -1448,15 +1478,12 @@ esp_err_t drv_zw111_request_enroll(void)
     }
 
     bool was_powered = s_dev.power;
-    s_ready_add = true;
-    s_cancel_add = false;
-    s_ready_del = false;
-    s_ready_clear = false;
+    s_pending_op = ZW111_OP_ENROLL;
 
     esp_err_t err = dispatch_cmd_locked(ZW111_STATE_ENROLL);
     if (err != ESP_OK)
     {
-        clear_pending_flags_locked();
+        clear_pending_op_locked();
         zw111_unlock();
         return err;
     }
@@ -1485,15 +1512,19 @@ esp_err_t drv_zw111_request_cancel_enroll(void)
         zw111_unlock();
         return ESP_ERR_TIMEOUT;
     }
-    bool was_enrolling = s_ready_add || (s_dev.power && s_dev.state == ZW111_STATE_ENROLL);
-    s_ready_add = false;
+    bool was_enrolling = (s_pending_op == ZW111_OP_ENROLL) ||
+                         (s_dev.power && s_dev.state == ZW111_STATE_ENROLL);
     if (s_dev.power && s_dev.state != ZW111_STATE_SLEEP)
     {
-        s_cancel_add = true;
+        s_pending_op = ZW111_OP_CANCEL_ENROLL;
         if (s_boot_byte_seen && s_dev.state != ZW111_STATE_INIT)
         {
             (void)cancel_op_locked();
         }
+    }
+    else
+    {
+        clear_pending_op_locked();
     }
     zw111_unlock();
 
@@ -1525,14 +1556,11 @@ esp_err_t drv_zw111_request_delete(uint8_t finger_id)
         return ESP_ERR_TIMEOUT;
     }
     s_delete_id = finger_id;
-    s_ready_del = true;
-    s_ready_clear = false;
-    s_ready_add = false;
-    s_cancel_add = false;
+    s_pending_op = ZW111_OP_DELETE;
     esp_err_t err = dispatch_cmd_locked(ZW111_STATE_DELETE);
     if (err != ESP_OK)
     {
-        clear_pending_flags_locked();
+        clear_pending_op_locked();
     }
     zw111_unlock();
     return err;
@@ -1547,14 +1575,11 @@ esp_err_t drv_zw111_request_clear_all(void)
         zw111_unlock();
         return ESP_ERR_TIMEOUT;
     }
-    s_ready_clear = true;
-    s_ready_del = false;
-    s_ready_add = false;
-    s_cancel_add = false;
+    s_pending_op = ZW111_OP_CLEAR_ALL;
     esp_err_t err = dispatch_cmd_locked(ZW111_STATE_DELETE);
     if (err != ESP_OK)
     {
-        clear_pending_flags_locked();
+        clear_pending_op_locked();
     }
     zw111_unlock();
     return err;
@@ -1565,7 +1590,7 @@ void drv_zw111_force_shutdown_for_sleep(void)
     zw111_lock();
     if (s_dev.power)
     {
-        clear_pending_flags_locked();
+        clear_pending_op_locked();
         if (s_dev.busy)
         {
             (void)cancel_op_locked();

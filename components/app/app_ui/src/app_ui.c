@@ -63,6 +63,7 @@ typedef enum
     EVT_FP_VERIFYING,
     EVT_FP_TIMEOUT,
     EVT_UNLOCK_RESULT,
+    EVT_AUTH_LOCKED,
     EVT_ENROLL,
     EVT_MANAGE,
     EVT_LOW_BAT,
@@ -74,12 +75,37 @@ typedef enum
 typedef struct
 {
     ui_evt_type_t type;
-    uint8_t u8_a;
-    uint8_t u8_b;
-    uint8_t u8_c;
-    uint8_t u8_d;
-    bool flag;
-    int16_t id;
+    union
+    {
+        struct
+        {
+            uint8_t entered_len;
+        } pin;
+        struct
+        {
+            app_ui_auth_src_t src;
+            bool success;
+            int16_t detail_id;
+        } unlock;
+        struct
+        {
+            uint32_t remain_sec;
+        } lockout;
+        struct
+        {
+            app_ui_enroll_kind_t kind;
+            app_ui_enroll_stage_t stage;
+            uint8_t step;
+            uint8_t total_steps;
+            int16_t detail_id;
+        } enroll;
+        struct
+        {
+            app_ui_manage_op_t op;
+            bool success;
+            int16_t detail_id;
+        } manage;
+    } data;
 } ui_event_t;
 
 typedef struct
@@ -257,15 +283,8 @@ static void draw_status_bar(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], uint
     bool show_bat = !(bat_level == 0 && ((frame / 10) & 1U));
     if (show_bat)
     {
-        const uint8_t *bmp = c_chBat816_Full;
-        switch (bat_level)
-        {
-        case 3:  bmp = c_chBat816_Full;      break;
-        case 2:  bmp = c_chBat816_TwoThird;  break;
-        case 1:  bmp = c_chBat816_OneThird;  break;
-        default: bmp = c_chBat816_Empty;     break;
-        }
-        drv_oled_canvas_draw_bitmap(canvas, 111, 2, bmp, 16, 8, 1);
+        uint8_t icon_idx = (bat_level < DRV_OLED_BAT_ICON_COUNT) ? bat_level : 0U;
+        drv_oled_canvas_draw_bitmap(canvas, 111, 2, k_oled_bat_icons[icon_idx], 16, 8, 1);
     }
 
     drv_oled_canvas_draw_hline(canvas, 0, 14, DRV_OLED_WIDTH, 1);
@@ -687,7 +706,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
                 .line1 = "请输入密码",
                 .enter_ms = t_ms,
                 .duration_ms = APP_UI_PIN_TIMEOUT_MS,
-                .pin_len = evt->u8_a,
+                .pin_len = evt->data.pin.entered_len,
                 .pin_digit_ms = t_ms,
             };
             strncpy(next.status_tag, "PIN", sizeof(next.status_tag) - 1);
@@ -695,7 +714,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
         }
         else
         {
-            s_ui.pin_len = evt->u8_a;
+            s_ui.pin_len = evt->data.pin.entered_len;
             s_ui.pin_digit_ms = t_ms;
             s_ui.enter_ms = t_ms;
             s_ui.duration_ms = APP_UI_PIN_TIMEOUT_MS;
@@ -720,7 +739,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
             .scene = SCENE_PIN_INPUT,
             .line1 = "密码需六位",
             .shake_on_enter = true,
-            .pin_len = evt->u8_a,
+            .pin_len = evt->data.pin.entered_len,
             .enter_ms = t_ms,
             .duration_ms = APP_UI_PIN_SHORT_MS,
             .pin_digit_ms = -1000,
@@ -759,8 +778,8 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
 
     case EVT_UNLOCK_RESULT:
     {
-        app_ui_auth_src_t src = (app_ui_auth_src_t)evt->u8_a;
-        bool ok = evt->flag;
+        app_ui_auth_src_t src = evt->data.unlock.src;
+        bool ok = evt->data.unlock.success;
         next = (ui_state_t){
             .scene = SCENE_RESULT,
             .icon = ok ? ICON_CHECK_OK : ICON_CROSS_FAIL,
@@ -778,7 +797,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
             {
             case APP_UI_AUTH_FINGERPRINT:
                 next.line1 = "指纹解锁";
-                format_id_badge(next.badge, sizeof(next.badge), evt->id);
+                format_id_badge(next.badge, sizeof(next.badge), evt->data.unlock.detail_id);
                 break;
             case APP_UI_AUTH_CARD:     next.line1 = "刷卡解锁"; break;
             case APP_UI_AUTH_PASSWORD: next.line1 = "密码解锁"; break;
@@ -801,12 +820,28 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
         break;
     }
 
+    case EVT_AUTH_LOCKED:
+        next = (ui_state_t){
+            .scene = SCENE_RESULT,
+            .icon = ICON_CROSS_FAIL,
+            .line1 = "验证失败",
+            .line2 = "请重试",
+            .shake_on_enter = true,
+            .enter_ms = t_ms,
+            .duration_ms = 2200,
+        };
+        strncpy(next.status_tag, "LCK", sizeof(next.status_tag) - 1);
+        snprintf(next.badge, sizeof(next.badge), "WAIT %lus",
+                 (unsigned long)evt->data.lockout.remain_sec);
+        start_transition(s_ui.scene, &next, 1, t_ms, frame);
+        break;
+
     case EVT_ENROLL:
     {
-        app_ui_enroll_kind_t kind = (app_ui_enroll_kind_t)evt->u8_a;
-        app_ui_enroll_stage_t stage = (app_ui_enroll_stage_t)evt->u8_b;
-        uint8_t step = evt->u8_c;
-        uint8_t total = (evt->u8_d > 0U) ? evt->u8_d : 5U;
+        app_ui_enroll_kind_t kind = evt->data.enroll.kind;
+        app_ui_enroll_stage_t stage = evt->data.enroll.stage;
+        uint8_t step = evt->data.enroll.step;
+        uint8_t total = (evt->data.enroll.total_steps > 0U) ? evt->data.enroll.total_steps : 5U;
         bool keep_live = false;
 
         next = (ui_state_t){.scene = SCENE_ENROLL, .enter_ms = t_ms};
@@ -845,7 +880,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
                 next.line1 = "指纹添加";
                 next.line2 = "录入成功";
                 next.duration_ms = 2200;
-                format_id_badge(next.badge, sizeof(next.badge), evt->id);
+                format_id_badge(next.badge, sizeof(next.badge), evt->data.enroll.detail_id);
                 break;
             case APP_UI_ENROLL_EXISTS:
                 next.scene = SCENE_RESULT;
@@ -944,8 +979,8 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
 
     case EVT_MANAGE:
     {
-        app_ui_manage_op_t op = (app_ui_manage_op_t)evt->u8_a;
-        bool ok = evt->flag;
+        app_ui_manage_op_t op = evt->data.manage.op;
+        bool ok = evt->data.manage.success;
         next = (ui_state_t){
             .scene = SCENE_RESULT,
             .icon = ok ? ICON_CHECK_OK : ICON_CROSS_FAIL,
@@ -960,7 +995,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
         case APP_UI_MANAGE_DEL_FINGER:
             next.line1 = "指纹删除";
             next.line2 = ok ? "删除成功" : "删除失败";
-            format_id_badge(next.badge, sizeof(next.badge), evt->id);
+            format_id_badge(next.badge, sizeof(next.badge), evt->data.manage.detail_id);
             break;
         case APP_UI_MANAGE_CLEAR_FINGER:
             next.line1 = "清空指纹";
@@ -1189,7 +1224,7 @@ void app_ui_show_pin_input(uint8_t entered_len)
 {
     ui_event_t evt = {
         .type = EVT_PIN_DIGIT,
-        .u8_a = (entered_len > LOCK_PASSCODE_LEN) ? LOCK_PASSCODE_LEN : entered_len,
+        .data.pin.entered_len = (entered_len > LOCK_PASSCODE_LEN) ? LOCK_PASSCODE_LEN : entered_len,
     };
     post_event(&evt);
 }
@@ -1204,7 +1239,7 @@ void app_ui_show_pin_too_short(uint8_t entered_len)
 {
     ui_event_t evt = {
         .type = EVT_PIN_SHORT,
-        .u8_a = (entered_len > LOCK_PASSCODE_LEN) ? LOCK_PASSCODE_LEN : entered_len,
+        .data.pin.entered_len = (entered_len > LOCK_PASSCODE_LEN) ? LOCK_PASSCODE_LEN : entered_len,
     };
     post_event(&evt);
 }
@@ -1225,9 +1260,20 @@ void app_ui_show_unlock_result(app_ui_auth_src_t src, bool success, int16_t deta
 {
     ui_event_t evt = {
         .type = EVT_UNLOCK_RESULT,
-        .u8_a = (uint8_t)src,
-        .flag = success,
-        .id = detail_id,
+        .data.unlock = {
+            .src = src,
+            .success = success,
+            .detail_id = detail_id,
+        },
+    };
+    post_event(&evt);
+}
+
+void app_ui_show_auth_locked(uint32_t remain_sec)
+{
+    ui_event_t evt = {
+        .type = EVT_AUTH_LOCKED,
+        .data.lockout.remain_sec = remain_sec,
     };
     post_event(&evt);
 }
@@ -1237,11 +1283,13 @@ void app_ui_show_enroll_state(app_ui_enroll_kind_t kind, app_ui_enroll_stage_t s
 {
     ui_event_t evt = {
         .type = EVT_ENROLL,
-        .u8_a = (uint8_t)kind,
-        .u8_b = (uint8_t)stage,
-        .u8_c = step,
-        .u8_d = total_steps,
-        .id = detail_id,
+        .data.enroll = {
+            .kind = kind,
+            .stage = stage,
+            .step = step,
+            .total_steps = total_steps,
+            .detail_id = detail_id,
+        },
     };
     post_event(&evt);
 }
@@ -1250,9 +1298,11 @@ void app_ui_show_manage_result(app_ui_manage_op_t op, bool success, int16_t deta
 {
     ui_event_t evt = {
         .type = EVT_MANAGE,
-        .u8_a = (uint8_t)op,
-        .flag = success,
-        .id = detail_id,
+        .data.manage = {
+            .op = op,
+            .success = success,
+            .detail_id = detail_id,
+        },
     };
     post_event(&evt);
 }

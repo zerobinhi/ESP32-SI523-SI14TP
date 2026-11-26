@@ -1,6 +1,6 @@
 /**
  * @file net_wifi.c
- * @brief SoftAP Wi-Fi and Captive Portal DHCP/DNS initialization implementation.
+ * @brief SoftAP Wi-Fi provisioning and Captive Portal DHCP/DNS initialization implementation.
  */
 
 #include "net_wifi.h"
@@ -22,11 +22,24 @@
 
 static const char *TAG = "net_wifi";
 
-static char s_ap_ssid[32] = {0};
-static char s_ap_pass[64] = {0};
-static char s_ap_ip[16] = "192.168.4.1";
+#define NET_WIFI_AP_STORE_MAGIC   0x4E455432UL /* 'NET2' */
+#define NET_WIFI_AP_STORE_VERSION 1U
+#define NET_WIFI_PORTAL_URI_LEN   (8U + LOCK_IPV4_STR_LEN)
+
+typedef struct
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    char ssid[LOCK_AP_SSID_BUF_LEN];
+    char password[LOCK_AP_PASS_BUF_LEN];
+} net_ap_store_t;
+
+static char s_ap_ssid[LOCK_AP_SSID_BUF_LEN] = {0};
+static char s_ap_pass[LOCK_AP_PASS_BUF_LEN] = {0};
+static char s_ap_ip[LOCK_IPV4_STR_LEN] = "192.168.4.1";
 static portMUX_TYPE s_sta_lock = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t s_sta_count = 0;
+static uint8_t s_sta_count = 0U;
 
 static SemaphoreHandle_t s_cfg_mutex = NULL;
 static esp_event_handler_instance_t s_evt_inst = NULL;
@@ -49,6 +62,18 @@ static void cfg_unlock(void)
     {
         xSemaphoreGive(s_cfg_mutex);
     }
+}
+
+static esp_err_t persist_ap_store(const char *ssid, const char *password)
+{
+    net_ap_store_t store = {
+        .magic = NET_WIFI_AP_STORE_MAGIC,
+        .version = NET_WIFI_AP_STORE_VERSION,
+    };
+    strncpy(store.ssid, ssid, LOCK_AP_SSID_BUF_LEN - 1U);
+    strncpy(store.password, password, LOCK_AP_PASS_BUF_LEN - 1U);
+
+    return svc_storage_set_blob(NULL, LOCK_NVS_NS_NET, LOCK_NVS_KEY_AP_CFG, &store, sizeof(store));
 }
 
 bool net_wifi_is_valid_token(const char *str, size_t min_len, size_t max_len)
@@ -156,29 +181,13 @@ esp_err_t net_wifi_save_ap_config(const char *ssid, const char *password)
                         net_wifi_is_valid_token(password, LOCK_AP_MIN_PASS_LEN, LOCK_AP_MAX_PASS_LEN),
                         ESP_ERR_INVALID_ARG, TAG, "Invalid Wi-Fi credentials");
 
-    char prev_ssid[32] = {0};
-    cfg_lock();
-    strncpy(prev_ssid, s_ap_ssid, sizeof(prev_ssid) - 1U);
-    cfg_unlock();
-
-    ESP_RETURN_ON_ERROR(svc_storage_set_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_SSID, ssid),
-                        TAG, "Save SSID to NVS failed");
-    esp_err_t pass_err = svc_storage_set_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_PASS, password);
-    if (pass_err != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Save AP pass to NVS failed: %s; rolling back SSID", esp_err_to_name(pass_err));
-        if (prev_ssid[0] != '\0')
-        {
-            (void)svc_storage_set_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_SSID, prev_ssid);
-        }
-        return pass_err;
-    }
+    ESP_RETURN_ON_ERROR(persist_ap_store(ssid, password), TAG, "Persist AP config failed");
 
     cfg_lock();
-    strncpy(s_ap_ssid, ssid, sizeof(s_ap_ssid) - 1U);
-    s_ap_ssid[sizeof(s_ap_ssid) - 1U] = '\0';
-    strncpy(s_ap_pass, password, sizeof(s_ap_pass) - 1U);
-    s_ap_pass[sizeof(s_ap_pass) - 1U] = '\0';
+    strncpy(s_ap_ssid, ssid, LOCK_AP_SSID_BUF_LEN - 1U);
+    s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
+    strncpy(s_ap_pass, password, LOCK_AP_PASS_BUF_LEN - 1U);
+    s_ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
     cfg_unlock();
     return ESP_OK;
 }
@@ -198,7 +207,7 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
     esp_err_t loop_err = esp_event_loop_create_default();
     if (loop_err != ESP_OK && loop_err != ESP_ERR_INVALID_STATE)
     {
-        ESP_LOGE(TAG, "Event loop creation failed: %s", esp_err_to_name(loop_err));
+        ESP_LOGE(TAG, "Event loop creation failed (%s)", esp_err_to_name(loop_err));
         return loop_err;
     }
 
@@ -211,22 +220,34 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
                                                             &wifi_event_handler, NULL, &s_evt_inst),
                         TAG, "Register Wi-Fi handler failed");
 
-    size_t ssid_len = sizeof(s_ap_ssid);
-    if (svc_storage_get_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_SSID, s_ap_ssid, &ssid_len) != ESP_OK ||
-        !net_wifi_is_valid_token(s_ap_ssid, 1U, LOCK_AP_MAX_SSID_LEN))
-    {
-        strncpy(s_ap_ssid, LOCK_DEFAULT_AP_SSID, sizeof(s_ap_ssid) - 1U);
-        s_ap_ssid[sizeof(s_ap_ssid) - 1U] = '\0';
-        (void)svc_storage_set_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_SSID, s_ap_ssid);
-    }
+    net_ap_store_t store = {0};
+    size_t store_len = sizeof(store);
+    esp_err_t store_err = svc_storage_get_blob(NULL, LOCK_NVS_NS_NET, LOCK_NVS_KEY_AP_CFG,
+                                               &store, &store_len);
+    store.ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
+    store.password[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
 
-    size_t pass_len = sizeof(s_ap_pass);
-    if (svc_storage_get_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_PASS, s_ap_pass, &pass_len) != ESP_OK ||
-        !net_wifi_is_valid_token(s_ap_pass, LOCK_AP_MIN_PASS_LEN, LOCK_AP_MAX_PASS_LEN))
+    if (store_err == ESP_OK &&
+        store_len == sizeof(store) &&
+        store.magic == NET_WIFI_AP_STORE_MAGIC &&
+        store.version == NET_WIFI_AP_STORE_VERSION &&
+        net_wifi_is_valid_token(store.ssid, 1U, LOCK_AP_MAX_SSID_LEN) &&
+        net_wifi_is_valid_token(store.password, LOCK_AP_MIN_PASS_LEN, LOCK_AP_MAX_PASS_LEN))
     {
-        strncpy(s_ap_pass, LOCK_DEFAULT_AP_PASS, sizeof(s_ap_pass) - 1U);
-        s_ap_pass[sizeof(s_ap_pass) - 1U] = '\0';
-        (void)svc_storage_set_str(NULL, LOCK_NVS_NS_WIFI, LOCK_NVS_KEY_WIFI_PASS, s_ap_pass);
+        strncpy(s_ap_ssid, store.ssid, LOCK_AP_SSID_BUF_LEN - 1U);
+        s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
+        strncpy(s_ap_pass, store.password, LOCK_AP_PASS_BUF_LEN - 1U);
+        s_ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
+        ESP_LOGI(TAG, "Loaded SoftAP config from NVS (SSID=%s)", s_ap_ssid);
+    }
+    else
+    {
+        strncpy(s_ap_ssid, LOCK_DEFAULT_AP_SSID, LOCK_AP_SSID_BUF_LEN - 1U);
+        s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
+        strncpy(s_ap_pass, LOCK_DEFAULT_AP_PASS, LOCK_AP_PASS_BUF_LEN - 1U);
+        s_ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
+        (void)persist_ap_store(s_ap_ssid, s_ap_pass);
+        ESP_LOGW(TAG, "SoftAP config missing or invalid (%s), applied defaults", esp_err_to_name(store_err));
     }
 
     wifi_config_t wifi_cfg = {
@@ -248,14 +269,14 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
     esp_netif_ip_info_t ip_info;
     if (esp_netif_get_ip_info(ap_netif, &ip_info) == ESP_OK)
     {
-        char ip_addr[16] = {0};
+        char ip_addr[LOCK_IPV4_STR_LEN] = {0};
         inet_ntoa_r(ip_info.ip.addr, ip_addr, sizeof(ip_addr));
         cfg_lock();
-        strncpy(s_ap_ip, ip_addr, sizeof(s_ap_ip) - 1U);
-        s_ap_ip[sizeof(s_ap_ip) - 1U] = '\0';
+        strncpy(s_ap_ip, ip_addr, LOCK_IPV4_STR_LEN - 1U);
+        s_ap_ip[LOCK_IPV4_STR_LEN - 1U] = '\0';
         cfg_unlock();
 
-        char portal_uri[36];
+        char portal_uri[NET_WIFI_PORTAL_URI_LEN];
         snprintf(portal_uri, sizeof(portal_uri), "http://%s", ip_addr);
 
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_stop(ap_netif));
@@ -263,7 +284,7 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
             ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI,
             portal_uri, strlen(portal_uri)));
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_start(ap_netif));
-        ESP_LOGI(TAG, "SoftAP IP=%s, Captive URI=%s", ip_addr, portal_uri);
+        ESP_LOGI(TAG, "Captive URI ready (%s)", portal_uri);
     }
 
     net_dns_config_t dns_cfg = NET_DNS_CONFIG_SINGLE("*", "WIFI_AP_DEF");

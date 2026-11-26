@@ -24,6 +24,7 @@ typedef enum
     APP_LOCK_NET_EVT_OP_RESULT = 0,   /**< Operation status + message payload */
     APP_LOCK_NET_EVT_CARD_LIST,       /**< RFID card library changed -> push list */
     APP_LOCK_NET_EVT_FINGER_LIST,     /**< Fingerprint library changed -> push list */
+    APP_LOCK_NET_EVT_BATTERY,         /**< Battery voltage / tier updated */
 } app_lock_net_evt_type_t;
 
 typedef struct
@@ -31,6 +32,8 @@ typedef struct
     app_lock_net_evt_type_t type;
     const char *message;
     bool success;
+    int battery_mv;
+    uint8_t battery_level;
 } app_lock_net_evt_t;
 
 /**
@@ -110,6 +113,16 @@ size_t app_lock_mgr_get_finger_ids_snapshot(uint8_t *out_ids, size_t max_count);
  * @brief Notify UI that system/Wi-Fi/passcode settings were saved from portal.
  */
 void app_lock_mgr_notify_settings_saved(bool success);
+
+/**
+ * @brief Return remaining local authentication lockout seconds (0 if not locked out).
+ */
+uint32_t app_lock_mgr_get_lockout_remain_sec(void);
+
+/**
+ * @brief Re-baseline Si523 ACD once Wi-Fi SoftAP TX beacons are active.
+ */
+void app_lock_mgr_on_wifi_ready(void);
 
 #ifdef __cplusplus
 }

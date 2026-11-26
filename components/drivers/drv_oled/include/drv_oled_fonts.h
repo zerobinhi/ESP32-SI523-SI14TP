@@ -1,6 +1,6 @@
 /**
  * @file drv_oled_fonts.h
- * @brief Embedded ASCII, 16x16 Chinese glyph, and battery status bitmaps for SSD1306 OLED.
+ * @brief Monochrome OLED ASCII fonts, 16x16 Chinese glyph table, and battery icons.
  */
 
 #ifndef DRV_OLED_FONTS_H
@@ -13,23 +13,24 @@
 extern "C" {
 #endif
 
-extern const uint8_t c_chFont1206[95][12];
-extern const uint8_t c_chFont1608[95][16];
-extern const uint8_t c_chFont1612[95][36];
-extern const uint8_t c_chFont3216[95][64];
+/** @brief Battery icon array indices corresponding to drv_battery_level_t tiers (0..3). */
+#define DRV_OLED_BAT_ICON_COUNT 4U
 
-/*
- * 16x16 汉字字库索引与点阵表（阴码、列行式、逆向 LSB-first，每字连续 32 字节）
- * Hzk_chars 与 Hzk 逐字一一对应，如需自定义字体，按 Hzk_chars 顺序重新取模替换 Hzk 即可。
+extern const uint8_t k_oled_font_1206[95][12];
+extern const uint8_t k_oled_font_1608[95][16];
+extern const uint8_t k_oled_font_1612[95][36];
+extern const uint8_t k_oled_font_3216[95][64];
+
+/**
+ * @brief 16x16 UTF-8 glyph lookup string paired 1:1 with k_oled_hz_glyphs[].
+ * @note Preserve glyph order when updating bitmaps so UI prompts render identically.
  */
-extern const char Hzk_chars[];
-extern const uint8_t Hzk[92][32];
-extern const size_t Hzk_char_count;
+extern const char k_oled_hz_chars[];
+extern const uint8_t k_oled_hz_glyphs[92][32];
+extern const size_t k_oled_hz_count;
 
-extern const uint8_t c_chBat816_Full[16];
-extern const uint8_t c_chBat816_TwoThird[16];
-extern const uint8_t c_chBat816_OneThird[16];
-extern const uint8_t c_chBat816_Empty[16];
+/** @brief 16x8 horizontal battery indicator bitmaps indexed [0]=Empty .. [3]=Full. */
+extern const uint8_t k_oled_bat_icons[DRV_OLED_BAT_ICON_COUNT][16];
 
 #ifdef __cplusplus
 }

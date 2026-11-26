@@ -34,7 +34,7 @@ static void release_adc_resources(void)
         esp_err_t err = adc_cali_delete_scheme_curve_fitting(s_cali_handle);
         if (err != ESP_OK)
         {
-            ESP_LOGW(TAG, "adc_cali delete failed: %s", esp_err_to_name(err));
+            ESP_LOGW(TAG, "ADC cali delete failed (%s)", esp_err_to_name(err));
         }
         s_cali_handle = NULL;
     }
@@ -43,7 +43,7 @@ static void release_adc_resources(void)
         esp_err_t err = adc_oneshot_del_unit(s_adc_handle);
         if (err != ESP_OK)
         {
-            ESP_LOGW(TAG, "adc_oneshot delete failed: %s", esp_err_to_name(err));
+            ESP_LOGW(TAG, "ADC unit delete failed (%s)", esp_err_to_name(err));
         }
         s_adc_handle = NULL;
     }
@@ -72,7 +72,7 @@ static esp_err_t adc_hw_init(void)
         .bitwidth = LOCK_BAT_ADC_BITWIDTH,
     };
     ESP_GOTO_ON_ERROR(adc_cali_create_scheme_curve_fitting(&cali_cfg, &s_cali_handle),
-                      cleanup, TAG, "ADC calibration init failed");
+                      cleanup, TAG, "ADC cali init failed");
 
     return ESP_OK;
 
@@ -83,19 +83,19 @@ cleanup:
 
 static drv_battery_level_t classify_level(float mv)
 {
-    if (mv >= LOCK_BAT_FULL_MV)
+    if (mv >= LOCK_BAT_HIGH_MV)
     {
-        return DRV_BAT_LEVEL_FULL;
+        return DRV_BAT_LEVEL_HIGH;
     }
-    if (mv >= LOCK_BAT_TWO_THIRD_MV)
+    if (mv >= LOCK_BAT_MID_MV)
     {
-        return DRV_BAT_LEVEL_TWO_THIRD;
+        return DRV_BAT_LEVEL_MID;
     }
-    if (mv >= LOCK_BAT_ONE_THIRD_MV)
+    if (mv >= LOCK_BAT_LOW_MV)
     {
-        return DRV_BAT_LEVEL_ONE_THIRD;
+        return DRV_BAT_LEVEL_LOW;
     }
-    return DRV_BAT_LEVEL_EMPTY;
+    return DRV_BAT_LEVEL_CRITICAL;
 }
 
 static void battery_task(void *arg)
@@ -143,12 +143,12 @@ static void battery_task(void *arg)
 
                 int dv = (rounded_mv + DRV_BAT_DECIVOLT_ROUND_MV) / DRV_BAT_DECIVOLT_DIV_MV;
                 bool low_edge = false;
-                if (level == DRV_BAT_LEVEL_EMPTY && !low_warn_sent)
+                if (level == DRV_BAT_LEVEL_CRITICAL && !low_warn_sent)
                 {
                     low_warn_sent = true;
                     low_edge = true;
                 }
-                else if (level >= DRV_BAT_LEVEL_ONE_THIRD)
+                else if (level >= DRV_BAT_LEVEL_LOW)
                 {
                     low_warn_sent = false;
                 }
@@ -162,7 +162,7 @@ static void battery_task(void *arg)
             }
             else
             {
-                ESP_LOGW(TAG, "ADC cali conversion failed: %s", esp_err_to_name(c_err));
+                ESP_LOGW(TAG, "ADC cali conversion failed (%s)", esp_err_to_name(c_err));
             }
         }
 

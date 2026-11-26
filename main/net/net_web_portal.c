@@ -5,6 +5,7 @@
 
 #include "net_web_portal.h"
 #include "app_credentials.h"
+#include "app_lock_mgr.h"
 #include "drv_battery.h"
 #include "drv_zw111.h"
 #include "lock_config.h"
@@ -24,9 +25,11 @@
 
 static const char *TAG = "net_web";
 
+#define NET_WEB_REDIRECT_URI_LEN (9U + LOCK_IPV4_STR_LEN)
+
 static httpd_handle_t s_server = NULL;
 static int s_ws_clients[LOCK_WS_MAX_CLIENTS] = {0};
-static size_t s_ws_count = 0;
+static size_t s_ws_count = 0U;
 static SemaphoreHandle_t s_ws_mutex = NULL;
 
 static net_web_ws_count_cb_t s_ws_cb = NULL;
@@ -80,7 +83,7 @@ static void ws_session_close_cb(httpd_handle_t hd, int sockfd)
 {
     (void)hd;
     bool removed = false;
-    uint8_t ws_count = 0;
+    uint8_t ws_count = 0U;
 
     ws_lock();
     size_t prev = s_ws_count;
@@ -104,10 +107,10 @@ static void ws_session_close_cb(httpd_handle_t hd, int sockfd)
 static esp_err_t http_404_handler(httpd_req_t *req, httpd_err_code_t err)
 {
     (void)err;
-    char ip_str[16] = "192.168.4.1";
+    char ip_str[LOCK_IPV4_STR_LEN] = "192.168.4.1";
     (void)net_wifi_get_ap_ip_str(ip_str, sizeof(ip_str));
 
-    char location[36];
+    char location[NET_WEB_REDIRECT_URI_LEN];
     snprintf(location, sizeof(location), "http://%s/", ip_str);
 
     ESP_RETURN_ON_ERROR(httpd_resp_set_status(req, "302 Found"), TAG, "Set 302 status failed");
@@ -153,6 +156,11 @@ static esp_err_t ws_send_json_to_fd(int fd, cJSON *json)
 static esp_err_t ws_broadcast_json(cJSON *json)
 {
     ESP_RETURN_ON_FALSE(s_server != NULL && json != NULL, ESP_ERR_INVALID_STATE, TAG, "Invalid WS bcast");
+    if (!net_web_portal_has_clients())
+    {
+        return ESP_OK;
+    }
+
     char *json_str = cJSON_PrintUnformatted(json);
     ESP_RETURN_ON_FALSE(json_str != NULL, ESP_ERR_NO_MEM, TAG, "cJSON serialize failed");
 
@@ -163,27 +171,17 @@ static esp_err_t ws_broadcast_json(cJSON *json)
     };
 
     bool removed = false;
-    uint8_t ws_count = 0;
+    uint8_t ws_count = 0U;
 
     ws_lock();
-    for (size_t i = 0; i < s_ws_count; i++)
+    /* Reverse traversal lets swap-with-last removal inspect every remaining client cleanly */
+    for (size_t idx = s_ws_count; idx > 0U; idx--)
     {
+        size_t i = idx - 1U;
         if (httpd_ws_send_frame_async(s_server, s_ws_clients[i], &pkt) != ESP_OK)
         {
             ESP_LOGW(TAG, "Pruned dead WS client fd=%d", s_ws_clients[i]);
             s_ws_clients[i] = s_ws_clients[--s_ws_count];
-            if (i > 0U)
-            {
-                i--;
-            }
-            else
-            {
-                /* Re-check swapped element at slot 0 cleanly */
-                if (s_ws_count > 0U && httpd_ws_send_frame_async(s_server, s_ws_clients[0], &pkt) != ESP_OK)
-                {
-                    s_ws_clients[0] = s_ws_clients[--s_ws_count];
-                }
-            }
             removed = true;
         }
     }
@@ -210,7 +208,7 @@ static cJSON *build_cards_array(void)
     size_t cnt = app_cred_get_cards_snapshot(cards, LOCK_MAX_CARDS);
     for (size_t i = 0; i < cnt; i++)
     {
-        char id_hex[LOCK_CARD_UID_MAX_LEN * 2U + 1U] = {0};
+        char id_hex[LOCK_CARD_HEX_BUF_LEN] = {0};
         if (app_cred_format_card_hex(&cards[i], id_hex, sizeof(id_hex)) != ESP_OK)
         {
             continue;
@@ -262,8 +260,8 @@ static cJSON *build_init_data_json(void)
         return NULL;
     }
 
-    char pwd[LOCK_PASSCODE_LEN + 1] = {0};
-    char ssid[32] = {0};
+    char pwd[LOCK_PASSCODE_BUF_LEN] = {0};
+    char ssid[LOCK_AP_SSID_BUF_LEN] = {0};
     (void)app_cred_get_passcode(pwd, sizeof(pwd));
     (void)net_wifi_get_ap_ssid(ssid, sizeof(ssid));
 
@@ -272,6 +270,10 @@ static cJSON *build_init_data_json(void)
     cJSON_AddStringToObject(root, "password", pwd);
     cJSON_AddStringToObject(root, "wifiSsid", ssid);
     cJSON_AddNumberToObject(root, "batteryMv", drv_battery_get_mv());
+    cJSON_AddNumberToObject(root, "batteryLevel", (double)drv_battery_get_level());
+    cJSON_AddNumberToObject(root, "maxCards", LOCK_MAX_CARDS);
+    cJSON_AddNumberToObject(root, "maxFingers", DRV_ZW111_MAX_FINGERS);
+    cJSON_AddNumberToObject(root, "lockedSec", (double)app_lock_mgr_get_lockout_remain_sec());
     cJSON_AddItemToObject(root, "fingers", fingers);
     cJSON_AddItemToObject(root, "cards", cards);
     return root;
@@ -327,6 +329,24 @@ static void push_operation_result(const char *msg, bool ok)
     cJSON_Delete(root);
 }
 
+static void push_battery_status(int voltage_mv, uint8_t level)
+{
+    if (!net_web_portal_has_clients())
+    {
+        return;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL)
+    {
+        return;
+    }
+    cJSON_AddStringToObject(root, "type", "battery");
+    cJSON_AddNumberToObject(root, "mv", voltage_mv);
+    cJSON_AddNumberToObject(root, "level", level);
+    (void)ws_broadcast_json(root);
+    cJSON_Delete(root);
+}
+
 static void push_init_data(void)
 {
     cJSON *root = build_init_data_json();
@@ -355,6 +375,9 @@ void net_web_portal_on_lock_event(const app_lock_net_evt_t *evt, void *user_ctx)
     case APP_LOCK_NET_EVT_FINGER_LIST:
         push_fingerprint_list();
         break;
+    case APP_LOCK_NET_EVT_BATTERY:
+        push_battery_status(evt->battery_mv, evt->battery_level);
+        break;
     }
 }
 
@@ -362,7 +385,7 @@ static esp_err_t ws_post_handshake_cb(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
     bool rejected = false;
-    uint8_t ws_count = 0;
+    uint8_t ws_count = 0U;
 
     svc_power_touch_activity();
 
@@ -381,7 +404,7 @@ static esp_err_t ws_post_handshake_cb(httpd_req_t *req)
         if (s_ws_count < LOCK_WS_MAX_CLIENTS)
         {
             s_ws_clients[s_ws_count++] = fd;
-            ESP_LOGI(TAG, "WS joined fd=%d (total=%zu)", fd, s_ws_count);
+            ESP_LOGI(TAG, "WS client joined (fd=%d, total=%zu)", fd, s_ws_count);
         }
         else
         {
@@ -408,7 +431,7 @@ static esp_err_t ws_post_handshake_cb(httpd_req_t *req)
         esp_err_t send_err = ws_send_json_to_fd(fd, init_json);
         if (send_err != ESP_OK)
         {
-            ESP_LOGW(TAG, "Initial WS sync send failed (fd=%d): %s", fd, esp_err_to_name(send_err));
+            ESP_LOGW(TAG, "Initial WS sync failed (fd=%d, %s)", fd, esp_err_to_name(send_err));
         }
         cJSON_Delete(init_json);
     }
@@ -445,7 +468,7 @@ static void handle_ws_command(const char *cmd)
         uint64_t legacy_id = strtoull(arg, &endptr, 10);
         if (*arg == '\0' || endptr == arg || *endptr != '\0')
         {
-            ESP_LOGW(TAG, "Invalid delete_card arg: %s", cmd);
+            ESP_LOGW(TAG, "Invalid delete_card arg (%s)", cmd);
             push_operation_result("card_deleted", false);
             return;
         }
@@ -474,7 +497,7 @@ static void handle_ws_command(const char *cmd)
         unsigned long id = strtoul(arg, &endptr, 10);
         if (*arg == '\0' || endptr == arg || *endptr != '\0' || id >= DRV_ZW111_MAX_FINGERS)
         {
-            ESP_LOGW(TAG, "Invalid delete_fingerprint arg: %s", cmd);
+            ESP_LOGW(TAG, "Invalid delete_fingerprint arg (%s)", cmd);
             push_operation_result("fingerprint_deleted", false);
             return;
         }
@@ -499,14 +522,16 @@ static void handle_ws_command(const char *cmd)
             return;
         }
 
-        char ssid[32] = {0};
-        char wifi_pass[64] = {0};
-        char passcode[LOCK_PASSCODE_LEN + 2] = {0};
+        char ssid[LOCK_AP_SSID_BUF_LEN] = {0};
+        char wifi_pass[LOCK_AP_PASS_BUF_LEN] = {0};
+        char passcode[LOCK_PASSCODE_BUF_LEN] = {0};
 
         size_t ssid_len = (size_t)(c1 - p);
         size_t pass_len = (size_t)(c2 - (c1 + 1));
         size_t code_len = strlen(c2 + 1);
-        if (ssid_len >= sizeof(ssid) || pass_len >= sizeof(wifi_pass) || code_len >= sizeof(passcode))
+        if (ssid_len > LOCK_AP_MAX_SSID_LEN ||
+            pass_len > LOCK_AP_MAX_PASS_LEN ||
+            code_len != LOCK_PASSCODE_LEN)
         {
             push_operation_result("settings_saved", false);
             return;
@@ -524,7 +549,7 @@ static void handle_ws_command(const char *cmd)
             return;
         }
 
-        char prev_passcode[LOCK_PASSCODE_LEN + 1] = {0};
+        char prev_passcode[LOCK_PASSCODE_BUF_LEN] = {0};
         (void)app_cred_get_passcode(prev_passcode, sizeof(prev_passcode));
 
         esp_err_t e1 = app_cred_set_passcode(passcode);
@@ -543,7 +568,7 @@ static void handle_ws_command(const char *cmd)
     }
     else
     {
-        ESP_LOGW(TAG, "Unknown WS cmd: %s", cmd);
+        ESP_LOGW(TAG, "Unknown WS cmd (%s)", cmd);
         push_operation_result("unknown_command", false);
     }
 }
@@ -587,7 +612,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
         {
             s_ws_cb(ws_count, s_ws_ctx);
         }
-        ESP_LOGI(TAG, "WS client closed fd=%d", fd);
+        ESP_LOGI(TAG, "WS client closed (fd=%d)", fd);
         return ESP_OK;
     }
 
@@ -625,7 +650,7 @@ esp_err_t net_web_portal_start(net_web_ws_count_cb_t cb, void *user_ctx)
     esp_err_t ret = httpd_start(&s_server, &cfg);
     if (ret != ESP_OK)
     {
-        ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "httpd_start failed (%s)", esp_err_to_name(ret));
         (void)net_web_portal_stop();
         return ret;
     }
@@ -665,7 +690,7 @@ esp_err_t net_web_portal_stop(void)
     if (s_ws_mutex != NULL)
     {
         ws_lock();
-        s_ws_count = 0;
+        s_ws_count = 0U;
         ws_unlock();
         vSemaphoreDelete(s_ws_mutex);
         s_ws_mutex = NULL;

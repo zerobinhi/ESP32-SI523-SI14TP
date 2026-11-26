@@ -84,7 +84,7 @@ void drv_oled_canvas_show_char(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], i
 void drv_oled_canvas_show_string(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], int16_t x, int16_t y, const char *str, uint8_t size, uint8_t color);
 void drv_oled_canvas_show_chinese(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], int16_t x, int16_t y, uint16_t idx, uint8_t color);
 
-/** @brief Look up a UTF-8 Chinese character in Hzk table; returns index or -1 if absent. */
+/** @brief Look up a UTF-8 Chinese character in k_oled_hz_glyphs; returns index or -1 if absent. */
 int16_t drv_oled_fonts_find_chinese(const char *utf8_char);
 /** @brief Measure pixel width of a mixed UTF-8 Chinese/ASCII string. */
 uint16_t drv_oled_text_measure_width(const char *utf8_str, uint8_t ascii_size, uint8_t spacing);

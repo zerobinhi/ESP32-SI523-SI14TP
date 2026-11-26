@@ -46,6 +46,10 @@ static const char *TAG = "drv_si14tp";
 #define SI14_RESET_SETTLE_MS         10U
 #define SI14_CHHOLD1_UNUSED_MASK     0x01U /* Ch1 unused -> disable sensing & calibration */
 #define SI14_CHHOLD2_UNUSED_MASK     0x20U /* Ch14 unused -> disable sensing & calibration */
+#define SI14_CALHOLD_ENABLE_ALL      0x00U
+#define SI14_REFRST_NORMAL           0x00U
+#define SI14_OUTPUT_BYTES            4U
+#define SI14_TOUCH_ACTIVE_BITS       0x03U
 #define SI14_KEY_CHAN_COUNT          14U
 #define SI14_KEY_MAP_COUNT           15U
 
@@ -58,7 +62,7 @@ static drv_si14tp_key_cb_t s_key_cb = NULL;
 static void *s_key_ctx = NULL;
 
 /* Channel index 1..14 -> keypad character (0 = unused channel) */
-static const char k_key_map[SI14_KEY_MAP_COUNT] = {
+static const char k_chan_key_map[SI14_KEY_MAP_COUNT] = {
     0, 0, '5', '2', '8', '3', '6', '9', '#', '0', '*', '7', '4', '1', 0};
 
 static void IRAM_ATTR si14tp_isr_handler(void *arg)
@@ -79,20 +83,26 @@ static esp_err_t write_reg(uint8_t reg, uint8_t data)
     esp_err_t err = i2c_master_transmit(s_i2c_dev, buf, sizeof(buf), LOCK_I2C_TIMEOUT_MS);
     if (err != ESP_OK)
     {
-        ESP_LOGE(TAG, "write reg 0x%02X failed: %s", reg, esp_err_to_name(err));
+        ESP_LOGE(TAG, "Write reg 0x%02X failed (%s)", reg, esp_err_to_name(err));
+    }
+    return err;
+}
+
+static esp_err_t read_regs(uint8_t start_reg, uint8_t *out_buf, size_t len)
+{
+    ESP_RETURN_ON_FALSE(s_i2c_dev != NULL && out_buf != NULL && len > 0U,
+                        ESP_ERR_INVALID_STATE, TAG, "Invalid read_regs args");
+    esp_err_t err = i2c_master_transmit_receive(s_i2c_dev, &start_reg, 1, out_buf, len, LOCK_I2C_TIMEOUT_MS);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Read reg 0x%02X (%uB) failed (%s)", start_reg, (unsigned)len, esp_err_to_name(err));
     }
     return err;
 }
 
 static esp_err_t read_reg(uint8_t reg, uint8_t *data)
 {
-    ESP_RETURN_ON_FALSE(s_i2c_dev != NULL && data != NULL, ESP_ERR_INVALID_STATE, TAG, "Invalid read_reg state");
-    esp_err_t err = i2c_master_transmit_receive(s_i2c_dev, &reg, 1, data, 1, LOCK_I2C_TIMEOUT_MS);
-    if (err != ESP_OK)
-    {
-        ESP_LOGE(TAG, "read reg 0x%02X failed: %s", reg, esp_err_to_name(err));
-    }
-    return err;
+    return read_regs(reg, data, 1U);
 }
 
 static void hardware_reset(void)
@@ -149,10 +159,10 @@ static esp_err_t configure_chip_registers(void)
 
     ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CHHOLD1, SI14_CHHOLD1_UNUSED_MASK), disable_i2c, TAG, "CHHOLD1 failed");
     ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CHHOLD2, SI14_CHHOLD2_UNUSED_MASK), disable_i2c, TAG, "CHHOLD2 failed");
-    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CALHOLD1, 0x00U), disable_i2c, TAG, "CALHOLD1 failed");
-    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CALHOLD2, 0x00U), disable_i2c, TAG, "CALHOLD2 failed");
-    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST1, 0x00), disable_i2c, TAG, "REFRST1 failed");
-    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST2, 0x00), disable_i2c, TAG, "REFRST2 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CALHOLD1, SI14_CALHOLD_ENABLE_ALL), disable_i2c, TAG, "CALHOLD1 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CALHOLD2, SI14_CALHOLD_ENABLE_ALL), disable_i2c, TAG, "CALHOLD2 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST1, SI14_REFRST_NORMAL), disable_i2c, TAG, "REFRST1 failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST2, SI14_REFRST_NORMAL), disable_i2c, TAG, "REFRST2 failed");
 
     vTaskDelay(pdMS_TO_TICKS(SI14_INIT_SETTLE_MS));
 
@@ -163,39 +173,33 @@ disable_i2c:
 
 static int scan_active_channel(void)
 {
-    uint8_t buf[4] = {0};
-    bool ok = true;
+    uint8_t buf[SI14_OUTPUT_BYTES] = {0};
 
     (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, false);
     /* Wait briefly after waking I2C interface to avoid reading stale output latch */
     esp_rom_delay_us(SI14_IIC_WAKE_SETTLE_US);
 
-    for (uint8_t r = 0; r < sizeof(buf); r++)
-    {
-        if (read_reg((uint8_t)(SI14_REG_OUT1 + r), &buf[r]) != ESP_OK)
-        {
-            ok = false;
-            break;
-        }
-    }
+    /* Datasheet Sec 11.8.2: auto-increment reads OUT1..OUT4 (0x10..0x13) in one burst */
+    esp_err_t rd_err = read_regs(SI14_REG_OUT1, buf, sizeof(buf));
 
     (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, true);
-    if (!ok)
+    if (rd_err != ESP_OK)
     {
         return 0;
     }
 
     /* Output registers pack 4 channels per byte x 2 bits; 0x03 denotes active touch */
-    for (int i = 0; i < 4; i++)
+    for (uint8_t i = 0; i < SI14_OUTPUT_BYTES; i++)
     {
-        for (int j = 0; j < 4; j++)
+        for (uint8_t j = 0; j < 4U; j++)
         {
-            int key = i * 4 + j + 1;
+            int key = (int)i * 4 + (int)j + 1;
             if (key > (int)SI14_KEY_CHAN_COUNT)
             {
                 return 0;
             }
-            if (((buf[i] >> (j * 2)) & 0x03U) == 0x03U && k_key_map[key] != 0)
+            if (((buf[i] >> (j * 2U)) & SI14_TOUCH_ACTIVE_BITS) == SI14_TOUCH_ACTIVE_BITS &&
+                k_chan_key_map[key] != 0)
             {
                 return key;
             }
@@ -210,7 +214,7 @@ static void si14tp_task(void *arg)
     esp_err_t err = gpio_intr_enable(LOCK_SI14TP_INT_PIN);
     if (err != ESP_OK)
     {
-        ESP_LOGE(TAG, "Failed to enable INT pin: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "Enable INT pin failed (%s)", esp_err_to_name(err));
     }
 
     while (1)
@@ -229,7 +233,7 @@ static void si14tp_task(void *arg)
             continue;
         }
 
-        char ch = k_key_map[key_idx];
+        char ch = k_chan_key_map[key_idx];
         if (ch == 0)
         {
             continue;

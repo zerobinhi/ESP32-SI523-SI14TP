@@ -1,9 +1,6 @@
 /**
  * @file drv_battery.h
- * @brief Pure ADC battery voltage sampling and level estimation driver.
- *
- * Delivers battery telemetry changes to upper layers via registered callback
- * without any dependency on display or UI components.
+ * @brief Battery voltage ADC sampling and threshold classification driver.
  */
 
 #ifndef DRV_BATTERY_H
@@ -17,54 +14,46 @@
 extern "C" {
 #endif
 
-/**
- * @brief Coarse battery charge level derived from terminal voltage.
- */
+/** @brief Discrete battery charge tiers aligned with OLED status icon indices 0..3. */
 typedef enum
 {
-    DRV_BAT_LEVEL_UNKNOWN = -1,
-    DRV_BAT_LEVEL_EMPTY = 0,
-    DRV_BAT_LEVEL_ONE_THIRD = 1,
-    DRV_BAT_LEVEL_TWO_THIRD = 2,
-    DRV_BAT_LEVEL_FULL = 3,
+    DRV_BAT_LEVEL_UNKNOWN  = -1,
+    DRV_BAT_LEVEL_CRITICAL = 0,
+    DRV_BAT_LEVEL_LOW      = 1,
+    DRV_BAT_LEVEL_MID      = 2,
+    DRV_BAT_LEVEL_HIGH     = 3
 } drv_battery_level_t;
 
 /**
- * @brief Callback invoked on battery state updates or low-voltage threshold crossings.
+ * @brief Callback invoked on battery level change, 0.1V voltage change, or low-battery entry.
  *
- * @param[in] voltage_mv     Measured pack voltage in millivolts
- * @param[in] level          Classified charge tier
- * @param[in] low_triggered  true once on transition into DRV_BAT_LEVEL_EMPTY
- * @param[in] user_ctx       Opaque user pointer registered with drv_battery_init()
+ * @param[in] voltage_mv Filtered battery pack voltage in millivolts.
+ * @param[in] level      Discrete charge tier.
+ * @param[in] low_edge   true on transition into DRV_BAT_LEVEL_CRITICAL.
+ * @param[in] user_ctx   Opaque caller context passed to drv_battery_init().
  */
-typedef void (*drv_battery_cb_t)(int voltage_mv, drv_battery_level_t level,
-                                 bool low_triggered, void *user_ctx);
+typedef void (*drv_battery_cb_t)(int voltage_mv, drv_battery_level_t level, bool low_edge, void *user_ctx);
 
 /**
- * @brief Initialize ADC unit + curve-fitting calibration and start battery polling task.
+ * @brief Initialize ADC oneshot/calibration hardware and start the sampling task.
  *
- * @param[in] cb       Optional callback for battery updates (may be NULL for poll-only use)
- * @param[in] user_ctx Context pointer passed back to @p cb
- * @return esp_err_t   ESP_OK on success, ESP_ERR_NO_MEM or ADC init error on failure
- * @note Rolls back ADC unit and calibration handles automatically if task creation fails.
+ * @param[in] cb       Optional status change callback (may be NULL).
+ * @param[in] user_ctx Opaque pointer forwarded to @p cb.
+ * @return esp_err_t   ESP_OK on success, or ADC/task error code.
  */
 esp_err_t drv_battery_init(drv_battery_cb_t cb, void *user_ctx);
 
 /**
- * @brief Stop battery polling task and release ADC/calibration handles.
+ * @brief Stop battery sampling task and release ADC resources.
  *
- * @return esp_err_t ESP_OK on success
+ * @return esp_err_t ESP_OK on success.
  */
 esp_err_t drv_battery_deinit(void);
 
-/**
- * @brief Return the latest measured battery pack voltage in millivolts.
- */
+/** @brief Return latest measured battery voltage in millivolts (0 if unavailable). */
 int drv_battery_get_mv(void);
 
-/**
- * @brief Return the latest classified battery level.
- */
+/** @brief Return latest classified battery charge tier. */
 drv_battery_level_t drv_battery_get_level(void);
 
 #ifdef __cplusplus

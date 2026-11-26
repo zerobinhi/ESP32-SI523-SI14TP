@@ -72,6 +72,7 @@ void app_ui_show_pin_too_short(uint8_t entered_len);
 void app_ui_show_fp_verifying(void);
 void app_ui_show_fp_timeout(void);
 void app_ui_show_unlock_result(app_ui_auth_src_t src, bool success, int16_t detail_id);
+void app_ui_show_auth_locked(uint32_t remain_sec);
 void app_ui_show_enroll_state(app_ui_enroll_kind_t kind, app_ui_enroll_stage_t stage,
                               uint8_t step, uint8_t total_steps, int16_t detail_id);
 void app_ui_show_manage_result(app_ui_manage_op_t op, bool success, int16_t detail_id);

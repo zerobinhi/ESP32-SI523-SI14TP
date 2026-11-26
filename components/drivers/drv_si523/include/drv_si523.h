@@ -57,6 +57,13 @@ bool drv_si523_is_busy(void);
  */
 void drv_si523_notify_wakeup(void);
 
+/**
+ * @brief Request an asynchronous ACD noise-floor & baseline recalibration.
+ *
+ * Typically called after Wi-Fi SoftAP startup so RF beacon load is baked into baseline.
+ */
+esp_err_t drv_si523_recalibrate(void);
+
 #ifdef __cplusplus
 }
 #endif

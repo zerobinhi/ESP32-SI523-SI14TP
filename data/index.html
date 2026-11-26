@@ -265,6 +265,8 @@
 		let currentWifiSsid = '-';
 		let currentBatteryMv = 0;
 		let currentVersion = '-';
+		let maxCards = 32;
+		let maxFingers = 100;
 
 		let reconnectTimer = null;
 		let loadingTimer = null;
@@ -363,6 +365,12 @@
 						hideLoading();
 						handleOperationResult(data);
 						break;
+					case 'battery':
+						if (typeof data.mv === 'number') {
+							currentBatteryMv = data.mv;
+							document.getElementById('home-battery-voltage').textContent = formatBatteryText(currentBatteryMv);
+						}
+						break;
 					default:
 						console.warn('未知消息类型:', data.type);
 				}
@@ -378,9 +386,11 @@
 				remote_unlock: { success: '门锁已远程开启', fail: '远程开锁失败' },
 				fingerprint_added: { success: '指纹录入成功', fail: '指纹录入失败或超时' },
 				fingerprint_exists: { success: '操作成功', fail: '该指纹已录入，请更换手指' },
-				card_added: { success: '卡片添加成功', fail: '卡片已存在' },
-				card_limit: { success: '操作成功', fail: '卡片数量已达上限（最多20张）' },
-				fingerprint_limit: { success: '操作成功', fail: '指纹数量已达上限（最多100枚）' },
+				card_added: { success: '卡片添加成功', fail: '卡片已存在或添加失败' },
+				card_timeout: { success: '操作成功', fail: '等待刷卡超时，已自动取消' },
+				card_limit: { success: '操作成功', fail: `卡片数量已达上限（最多${maxCards}张）` },
+				fingerprint_limit: { success: '操作成功', fail: `指纹数量已达上限（最多${maxFingers}枚）` },
+				auth_locked: { success: '验证已恢复', fail: '本地验证连续失败，已暂时锁定' },
 				fingerprint_deleted: { success: '指纹删除成功', fail: '指纹删除失败' },
 				card_deleted: { success: '卡片删除成功', fail: '卡片删除失败' },
 				fingerprint_cleared: { success: '指纹清空成功', fail: '指纹清空失败' },
@@ -422,6 +432,12 @@
 			currentPassword = data.password || '';
 			currentWifiSsid = data.wifiSsid || '-';
 			currentBatteryMv = typeof data.batteryMv === 'number' ? data.batteryMv : 0;
+			if (typeof data.maxCards === 'number' && data.maxCards > 0) {
+				maxCards = data.maxCards;
+			}
+			if (typeof data.maxFingers === 'number' && data.maxFingers > 0) {
+				maxFingers = data.maxFingers;
+			}
 
 			document.getElementById('home-firmware-version').textContent = currentVersion;
 			document.getElementById('home-wifi-ssid').textContent = currentWifiSsid;
@@ -574,8 +590,8 @@
 					`WiFi名称: ${currentWifiSsid}\n` +
 					`固件版本: ${currentVersion}\n` +
 					`电池电压: ${formatBatteryText(currentBatteryMv)}\n` +
-					`指纹数量: ${fingerprintData.length}\n` +
-					`卡片数量: ${cardData.length}\n` +
+					`指纹数量: ${fingerprintData.length}/${maxFingers}\n` +
+					`卡片数量: ${cardData.length}/${maxCards}\n` +
 					`当前密码: ${pwdDisplay}`,
 					'确定'
 				);
@@ -842,12 +858,12 @@
 			},
 			updateCardCount() {
 				const count = cardData.length;
-				document.getElementById('card-count').textContent = `${count} 张`;
+				document.getElementById('card-count').textContent = `${count} / ${maxCards} 张`;
 				document.getElementById('home-card-count').textContent = count;
 			},
 			updateFingerprintCount() {
 				const count = fingerprintData.length;
-				document.getElementById('fingerprint-count').textContent = `${count} 枚`;
+				document.getElementById('fingerprint-count').textContent = `${count} / ${maxFingers} 枚`;
 				document.getElementById('home-fingerprint-count').textContent = count;
 			},
 			showDeleteConfirm(type, id = null, action = 'delete') {

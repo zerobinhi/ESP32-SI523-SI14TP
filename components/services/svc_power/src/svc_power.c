@@ -134,6 +134,7 @@ static void power_task(void *arg)
         ESP_LOGI(TAG, "Idle timeout (%lus), preparing light sleep", (unsigned long)s_idle_timeout_sec);
 
         bool pre_sleep_ok = true;
+        size_t pre_sleep_ran = 0;
         for (size_t i = 0; i < count; i++)
         {
             if (snapshot[i].on_pre_sleep != NULL)
@@ -147,11 +148,12 @@ static void power_task(void *arg)
                     break;
                 }
             }
+            pre_sleep_ran = i + 1;
         }
 
         if (!pre_sleep_ok)
         {
-            for (size_t i = 0; i < count; i++)
+            for (size_t i = 0; i < pre_sleep_ran; i++)
             {
                 if (snapshot[i].on_post_wake != NULL)
                 {

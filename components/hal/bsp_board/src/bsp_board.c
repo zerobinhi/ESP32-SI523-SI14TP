@@ -151,6 +151,9 @@ esp_err_t bsp_board_gpio_config_output(gpio_num_t pin, bool active_low, bool ini
 
 esp_err_t bsp_board_gpio_config_input(gpio_num_t pin, bool pull_up, bool pull_down, gpio_int_type_t intr_type)
 {
+    ESP_RETURN_ON_FALSE(GPIO_IS_VALID_GPIO(pin) && (uint32_t)pin < 64U,
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid input GPIO %d", (int)pin);
+
     gpio_config_t cfg = {
         .pin_bit_mask = (1ULL << (uint32_t)pin),
         .mode = GPIO_MODE_INPUT,

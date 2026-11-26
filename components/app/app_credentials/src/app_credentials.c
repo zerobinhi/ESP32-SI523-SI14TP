@@ -1,6 +1,6 @@
 /**
  * @file app_credentials.c
- * @brief Credential persistence and verification repository implementation.
+ * @brief Atomic credential persistence and verification repository implementation.
  */
 
 #include "app_credentials.h"
@@ -13,8 +13,19 @@
 
 static const char *TAG = "app_credentials";
 
+#define APP_CRED_CARD_STORE_MAGIC   0x43524432UL /* 'CRD2' */
+#define APP_CRED_CARD_STORE_VERSION 1U
+
+typedef struct
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t count;
+    app_card_record_t items[LOCK_MAX_CARDS];
+} app_card_store_t;
+
 static SemaphoreHandle_t s_cred_mutex = NULL;
-static char s_passcode[LOCK_PASSCODE_LEN + 1] = {0};
+static char s_passcode[LOCK_PASSCODE_BUF_LEN] = {0};
 static app_card_record_t s_cards[LOCK_MAX_CARDS] = {0};
 static uint8_t s_card_count = 0;
 
@@ -56,12 +67,12 @@ static uint64_t record_to_legacy_u64(const app_card_record_t *rec)
     {
         return 0ULL;
     }
-    uint64_t v = 0ULL;
+    uint64_t val = 0ULL;
     for (uint8_t i = 0; i < rec->uid_len; i++)
     {
-        v = (v << 8) | rec->uid[i];
+        val = (val << 8) | rec->uid[i];
     }
-    return v;
+    return val;
 }
 
 static void make_normalized_record(const uint8_t *uid, uint8_t uid_len, app_card_record_t *out)
@@ -80,17 +91,25 @@ static uint8_t find_card_locked(const uint8_t *uid, uint8_t uid_len)
             return (uint8_t)(i + 1U);
         }
     }
-    return 0;
+    return 0U;
 }
 
 static esp_err_t persist_cards_locked(void)
 {
-    ESP_RETURN_ON_ERROR(svc_storage_set_blob(NULL, LOCK_NVS_NS_CARD, LOCK_NVS_KEY_CARD_RECS,
-                                             s_cards, sizeof(s_cards)),
-                        TAG, "Persist card records failed");
-    ESP_RETURN_ON_ERROR(svc_storage_set_u8(NULL, LOCK_NVS_NS_CARD, LOCK_NVS_KEY_CARD_COUNT,
-                                           s_card_count),
-                        TAG, "Persist card count failed");
+    app_card_store_t store = {
+        .magic = APP_CRED_CARD_STORE_MAGIC,
+        .version = APP_CRED_CARD_STORE_VERSION,
+        .count = s_card_count,
+    };
+    if (s_card_count > 0U)
+    {
+        memcpy(store.items, s_cards, (size_t)s_card_count * sizeof(app_card_record_t));
+    }
+
+    /* Single versioned blob write keeps count and UID entries atomic across power loss */
+    ESP_RETURN_ON_ERROR(svc_storage_set_blob(NULL, LOCK_NVS_NS_AUTH, LOCK_NVS_KEY_CARDS,
+                                             &store, sizeof(store)),
+                        TAG, "Persist card store failed");
     return ESP_OK;
 }
 
@@ -118,109 +137,67 @@ esp_err_t app_cred_init(void)
         ESP_RETURN_ON_FALSE(s_cred_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Credential mutex alloc failed");
     }
 
-    char loaded_pwd[LOCK_PASSCODE_LEN + 1] = {0};
+    char loaded_pwd[LOCK_PASSCODE_BUF_LEN] = {0};
     size_t pwd_len = sizeof(loaded_pwd);
-    esp_err_t pwd_err = svc_storage_get_str(NULL, LOCK_NVS_NS_TOUCH, LOCK_NVS_KEY_TOUCH_PASSCODE,
+    esp_err_t pwd_err = svc_storage_get_str(NULL, LOCK_NVS_NS_AUTH, LOCK_NVS_KEY_PIN,
                                             loaded_pwd, &pwd_len);
 
-    uint8_t loaded_cnt = 0;
-    esp_err_t cnt_err = svc_storage_get_u8(NULL, LOCK_NVS_NS_CARD, LOCK_NVS_KEY_CARD_COUNT, &loaded_cnt);
+    app_card_store_t store = {0};
+    size_t store_len = sizeof(store);
+    esp_err_t store_err = svc_storage_get_blob(NULL, LOCK_NVS_NS_AUTH, LOCK_NVS_KEY_CARDS,
+                                               &store, &store_len);
 
     cred_lock();
     if (pwd_err == ESP_OK && app_cred_is_valid_passcode(loaded_pwd))
     {
         memcpy(s_passcode, loaded_pwd, sizeof(s_passcode));
-        ESP_LOGI(TAG, "Touch passcode loaded from NVS");
+        ESP_LOGI(TAG, "Passcode loaded from NVS");
     }
     else
     {
-        ESP_LOGW(TAG, "Passcode missing/invalid (%s), applying default", esp_err_to_name(pwd_err));
+        ESP_LOGW(TAG, "Passcode missing or invalid (%s), applying default", esp_err_to_name(pwd_err));
         strncpy(s_passcode, LOCK_DEFAULT_PASSCODE, LOCK_PASSCODE_LEN);
         s_passcode[LOCK_PASSCODE_LEN] = '\0';
-        esp_err_t save_err = svc_storage_set_str(NULL, LOCK_NVS_NS_TOUCH,
-                                                 LOCK_NVS_KEY_TOUCH_PASSCODE, s_passcode);
+        esp_err_t save_err = svc_storage_set_str(NULL, LOCK_NVS_NS_AUTH,
+                                                 LOCK_NVS_KEY_PIN, s_passcode);
         if (save_err != ESP_OK)
         {
-            ESP_LOGE(TAG, "Failed to persist default passcode: %s", esp_err_to_name(save_err));
+            ESP_LOGE(TAG, "Persist default passcode failed (%s)", esp_err_to_name(save_err));
         }
     }
 
     memset(s_cards, 0, sizeof(s_cards));
-    s_card_count = 0;
-    if (cnt_err == ESP_OK)
+    s_card_count = 0U;
+
+    if (store_err == ESP_OK &&
+        store_len == sizeof(store) &&
+        store.magic == APP_CRED_CARD_STORE_MAGIC &&
+        store.version == APP_CRED_CARD_STORE_VERSION)
     {
-        if (loaded_cnt > LOCK_MAX_CARDS)
+        uint16_t raw_cnt = (store.count <= LOCK_MAX_CARDS) ? store.count : LOCK_MAX_CARDS;
+        uint8_t valid_cnt = 0U;
+        for (uint16_t i = 0; i < raw_cnt; i++)
         {
-            ESP_LOGW(TAG, "Clamping card count %u -> %u", loaded_cnt, LOCK_MAX_CARDS);
-            loaded_cnt = LOCK_MAX_CARDS;
-        }
-        size_t rec_len = sizeof(s_cards);
-        esp_err_t rec_err = svc_storage_get_blob(NULL, LOCK_NVS_NS_CARD, LOCK_NVS_KEY_CARD_RECS,
-                                                 s_cards, &rec_len);
-        if (rec_err == ESP_OK && rec_len == sizeof(s_cards))
-        {
-            uint8_t valid_cnt = 0;
-            for (uint8_t i = 0; i < loaded_cnt; i++)
+            if (app_cred_is_valid_card_uid(store.items[i].uid, store.items[i].uid_len))
             {
-                if (app_cred_is_valid_card_uid(s_cards[i].uid, s_cards[i].uid_len))
-                {
-                    if (valid_cnt != i)
-                    {
-                        s_cards[valid_cnt] = s_cards[i];
-                    }
-                    valid_cnt++;
-                }
-            }
-            if (valid_cnt < LOCK_MAX_CARDS)
-            {
-                memset(&s_cards[valid_cnt], 0, (size_t)(LOCK_MAX_CARDS - valid_cnt) * sizeof(app_card_record_t));
-            }
-            s_card_count = valid_cnt;
-            ESP_LOGI(TAG, "Loaded %u RFID card records from NVS", s_card_count);
-        }
-        else if (rec_err == ESP_ERR_NVS_NOT_FOUND)
-        {
-            /* One-time migration from legacy uint64 card_ids blob */
-            uint64_t legacy_ids[LOCK_MAX_CARDS] = {0};
-            size_t legacy_len = sizeof(legacy_ids);
-            esp_err_t leg_err = svc_storage_get_blob(NULL, LOCK_NVS_NS_CARD, LOCK_NVS_KEY_CARD_IDS,
-                                                     legacy_ids, &legacy_len);
-            if (leg_err == ESP_OK)
-            {
-                for (uint8_t i = 0; i < loaded_cnt && s_card_count < LOCK_MAX_CARDS; i++)
-                {
-                    if (legacy_ids[i] == 0ULL)
-                    {
-                        continue;
-                    }
-                    uint8_t len = (legacy_ids[i] > 0xFFFFFFFFULL) ? 7U : 4U;
-                    app_card_record_t *dst = &s_cards[s_card_count++];
-                    dst->uid_len = len;
-                    for (uint8_t b = 0; b < len; b++)
-                    {
-                        dst->uid[b] = (uint8_t)((legacy_ids[i] >> (8U * (len - 1U - b))) & 0xFFU);
-                    }
-                }
-                (void)persist_cards_locked();
-                ESP_LOGI(TAG, "Migrated %u legacy RFID cards to 10-byte UID format", s_card_count);
-            }
-            else
-            {
-                ESP_LOGW(TAG, "Legacy card blob load failed (%s), resetting count", esp_err_to_name(leg_err));
-                memset(s_cards, 0, sizeof(s_cards));
-                s_card_count = 0;
+                make_normalized_record(store.items[i].uid, store.items[i].uid_len, &s_cards[valid_cnt++]);
             }
         }
-        else
-        {
-            ESP_LOGW(TAG, "Card record load failed (%s, len=%zu), resetting", esp_err_to_name(rec_err), rec_len);
-            memset(s_cards, 0, sizeof(s_cards));
-            s_card_count = 0;
-        }
+        s_card_count = valid_cnt;
+        ESP_LOGI(TAG, "Loaded %u RFID card records from NVS", s_card_count);
     }
     else
     {
-        ESP_LOGI(TAG, "No saved RFID cards found (%s)", esp_err_to_name(cnt_err));
+        if (store_err != ESP_ERR_NVS_NOT_FOUND)
+        {
+            ESP_LOGW(TAG, "Card store invalid or missing (%s, len=%zu), resetting",
+                     esp_err_to_name(store_err), store_len);
+        }
+        else
+        {
+            ESP_LOGI(TAG, "No saved RFID card store found, initializing empty store");
+        }
+        (void)persist_cards_locked();
     }
     cred_unlock();
 
@@ -236,7 +213,7 @@ esp_err_t app_cred_deinit(void)
     }
     memset(s_passcode, 0, sizeof(s_passcode));
     memset(s_cards, 0, sizeof(s_cards));
-    s_card_count = 0;
+    s_card_count = 0U;
     return ESP_OK;
 }
 
@@ -254,7 +231,7 @@ bool app_cred_verify_passcode(const char *candidate)
 
 esp_err_t app_cred_get_passcode(char *out_buf, size_t buf_size)
 {
-    ESP_RETURN_ON_FALSE(out_buf != NULL && buf_size > 0, ESP_ERR_INVALID_ARG, TAG, "Invalid buffer");
+    ESP_RETURN_ON_FALSE(out_buf != NULL && buf_size > 0U, ESP_ERR_INVALID_ARG, TAG, "Invalid buffer");
     cred_lock();
     strncpy(out_buf, s_passcode, buf_size - 1U);
     out_buf[buf_size - 1U] = '\0';
@@ -267,12 +244,12 @@ esp_err_t app_cred_set_passcode(const char *new_passcode)
     ESP_RETURN_ON_FALSE(app_cred_is_valid_passcode(new_passcode),
                         ESP_ERR_INVALID_ARG, TAG, "Passcode format invalid");
 
-    ESP_RETURN_ON_ERROR(svc_storage_set_str(NULL, LOCK_NVS_NS_TOUCH,
-                                            LOCK_NVS_KEY_TOUCH_PASSCODE, new_passcode),
-                        TAG, "Failed to persist new passcode");
+    ESP_RETURN_ON_ERROR(svc_storage_set_str(NULL, LOCK_NVS_NS_AUTH,
+                                            LOCK_NVS_KEY_PIN, new_passcode),
+                        TAG, "Persist new passcode failed");
 
     cred_lock();
-    memcpy(s_passcode, new_passcode, LOCK_PASSCODE_LEN + 1U);
+    memcpy(s_passcode, new_passcode, LOCK_PASSCODE_BUF_LEN);
     cred_unlock();
     return ESP_OK;
 }
@@ -297,9 +274,18 @@ esp_err_t app_cred_format_card_hex(const app_card_record_t *rec, char *out_hex, 
 
 static int hex_nibble(char c)
 {
-    if (c >= '0' && c <= '9') return (int)(c - '0');
-    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= '0' && c <= '9')
+    {
+        return (int)(c - '0');
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return (int)(c - 'A' + 10);
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return (int)(c - 'a' + 10);
+    }
     return -1;
 }
 
@@ -466,7 +452,7 @@ esp_err_t app_cred_clear_cards(void)
     memcpy(backup_cards, s_cards, sizeof(backup_cards));
 
     memset(s_cards, 0, sizeof(s_cards));
-    s_card_count = 0;
+    s_card_count = 0U;
     esp_err_t err = persist_cards_locked();
     if (err != ESP_OK)
     {
@@ -489,7 +475,7 @@ size_t app_cred_get_cards_snapshot(app_card_record_t *out_records, size_t max_co
 {
     if (out_records == NULL || max_count == 0U)
     {
-        return 0;
+        return 0U;
     }
     cred_lock();
     size_t count = (s_card_count < max_count) ? s_card_count : max_count;

@@ -2,9 +2,9 @@
  * @file lock_config.h
  * @brief Unified compile-time configuration layer backed by Kconfig defaults.
  *
- * All hardware pinouts, bus timeouts, protocol capacities, and FreeRTOS task
- * sizing live here so lower drivers and upper services share one configuration
- * contract with zero magic numbers or upward dependencies on main.
+ * All hardware pinouts, bus timeouts, protocol capacities, security limits,
+ * NVS keys, and FreeRTOS task sizing live here so lower drivers and upper
+ * services share a single contract with zero magic numbers or upward coupling.
  */
 
 #ifndef LOCK_CONFIG_H
@@ -55,11 +55,11 @@
 #ifndef CONFIG_LOCK_ZW111_UART_PORT
 #define CONFIG_LOCK_ZW111_UART_PORT 1
 #endif
-#ifndef CONFIG_LOCK_ZW111_TX_GPIO
-#define CONFIG_LOCK_ZW111_TX_GPIO 22
+#ifndef CONFIG_LOCK_ZW111_UART_RX_GPIO
+#define CONFIG_LOCK_ZW111_UART_RX_GPIO 22
 #endif
-#ifndef CONFIG_LOCK_ZW111_RX_GPIO
-#define CONFIG_LOCK_ZW111_RX_GPIO 23
+#ifndef CONFIG_LOCK_ZW111_UART_TX_GPIO
+#define CONFIG_LOCK_ZW111_UART_TX_GPIO 23
 #endif
 #ifndef CONFIG_LOCK_ZW111_CTL_GPIO
 #define CONFIG_LOCK_ZW111_CTL_GPIO 20
@@ -74,7 +74,7 @@
 #define CONFIG_LOCK_ACTUATOR_GPIO 11
 #endif
 #ifndef CONFIG_LOCK_MAX_CARDS
-#define CONFIG_LOCK_MAX_CARDS 20
+#define CONFIG_LOCK_MAX_CARDS 32
 #endif
 #ifndef CONFIG_LOCK_DEFAULT_PASSCODE
 #define CONFIG_LOCK_DEFAULT_PASSCODE "123456"
@@ -114,7 +114,7 @@
 #define LOCK_SI14TP_I2C_ADDR          CONFIG_LOCK_SI14TP_I2C_ADDR
 #define LOCK_SI14TP_I2C_FREQ_HZ       100000U
 
-/* ---------------- Peripheral GPIO Mapping (Hardware Frozen) ---------------- */
+/* ---------------- Peripheral GPIO Mapping (MCU-Perspective Pins) ---------------- */
 #define LOCK_SI523_RST_PIN            CONFIG_LOCK_SI523_RST_GPIO
 #define LOCK_SI523_INT_PIN            CONFIG_LOCK_SI523_INT_GPIO
 
@@ -124,8 +124,8 @@
 
 #define LOCK_ZW111_UART_PORT          CONFIG_LOCK_ZW111_UART_PORT
 #define LOCK_ZW111_BAUD_RATE          115200
-#define LOCK_ZW111_TX_PIN             CONFIG_LOCK_ZW111_TX_GPIO /* Module TX -> ESP32 RX */
-#define LOCK_ZW111_RX_PIN             CONFIG_LOCK_ZW111_RX_GPIO /* Module RX -> ESP32 TX */
+#define LOCK_ZW111_UART_RX_PIN        CONFIG_LOCK_ZW111_UART_RX_GPIO /* ESP32 RX <- Module TX */
+#define LOCK_ZW111_UART_TX_PIN        CONFIG_LOCK_ZW111_UART_TX_GPIO /* ESP32 TX -> Module RX */
 #define LOCK_ZW111_CTL_PIN            CONFIG_LOCK_ZW111_CTL_GPIO
 #define LOCK_ZW111_INT_PIN            CONFIG_LOCK_ZW111_INT_GPIO
 #define LOCK_ZW111_MAX_FINGERS        100U
@@ -133,35 +133,45 @@
 #define LOCK_BUZZER_CTL_PIN           CONFIG_LOCK_BUZZER_CTL_GPIO
 #define LOCK_ACTUATOR_PIN             CONFIG_LOCK_ACTUATOR_GPIO
 
-/* ---------------- Battery ADC & Voltage Divider Parameters ---------------- */
+/* ---------------- Battery ADC & Thresholds ---------------- */
 #define LOCK_BAT_ADC_UNIT             ADC_UNIT_1
 #define LOCK_BAT_ADC_CHANNEL          ADC_CHANNEL_1
 #define LOCK_BAT_ADC_ATTEN            ADC_ATTEN_DB_12
 #define LOCK_BAT_ADC_BITWIDTH         ADC_BITWIDTH_DEFAULT
 #define LOCK_BAT_DIVIDER_R_UPPER_OHM  470000.0f
 #define LOCK_BAT_DIVIDER_R_LOWER_OHM  470000.0f
-#define LOCK_BAT_FULL_MV              4100.0f
-#define LOCK_BAT_TWO_THIRD_MV         3800.0f
-#define LOCK_BAT_ONE_THIRD_MV         3500.0f
+#define LOCK_BAT_HIGH_MV              4100.0f
+#define LOCK_BAT_MID_MV               3800.0f
+#define LOCK_BAT_LOW_MV               3500.0f
 #define LOCK_BAT_SAMPLE_COUNT         8U
 #define LOCK_BAT_POLL_INTERVAL_MS     5000U
 
-/* ---------------- Credential, Power & Portal Limits ---------------- */
+/* ---------------- Credential, Security, Buffer & Timing Limits ---------------- */
 #define LOCK_MAX_CARDS                CONFIG_LOCK_MAX_CARDS
 #define LOCK_CARD_UID_MAX_LEN         10U
+#define LOCK_CARD_HEX_BUF_LEN         24U
 #define LOCK_PASSCODE_LEN             6U
+#define LOCK_PASSCODE_BUF_LEN         (LOCK_PASSCODE_LEN + 1U)
 #define LOCK_DEFAULT_PASSCODE         CONFIG_LOCK_DEFAULT_PASSCODE
 #define LOCK_UNLOCK_HOLD_MS           CONFIG_LOCK_UNLOCK_HOLD_MS
 #define LOCK_IDLE_SLEEP_SEC           CONFIG_LOCK_IDLE_SLEEP_SEC
+#define LOCK_PIN_INPUT_TIMEOUT_MS     8000U
+#define LOCK_CARD_ENROLL_TIMEOUT_MS   30000U
+#define LOCK_AUTH_MAX_FAILS           5U
+#define LOCK_AUTH_LOCKOUT_SEC         30U
 #define LOCK_PWR_MAX_PARTICIPANTS     8U
 
+/* ---------------- Network & Web Portal Limits ---------------- */
 #define LOCK_DEFAULT_AP_SSID          CONFIG_LOCK_DEFAULT_AP_SSID
 #define LOCK_DEFAULT_AP_PASS          CONFIG_LOCK_DEFAULT_AP_PASS
 #define LOCK_AP_CHANNEL               CONFIG_LOCK_AP_CHANNEL
 #define LOCK_AP_MAX_STA               CONFIG_LOCK_AP_MAX_STA
 #define LOCK_AP_MAX_SSID_LEN          31U
+#define LOCK_AP_SSID_BUF_LEN          32U
 #define LOCK_AP_MIN_PASS_LEN          8U
 #define LOCK_AP_MAX_PASS_LEN          63U
+#define LOCK_AP_PASS_BUF_LEN          64U
+#define LOCK_IPV4_STR_LEN             16U
 
 #define LOCK_SPIFFS_BASE_PATH         "/spiffs"
 #define LOCK_SPIFFS_INDEX_PATH        "/spiffs/index.html"
@@ -175,18 +185,13 @@
 #define LOCK_HTTP_STREAM_CHUNK_SIZE   1024U
 #define LOCK_HTTP_MAX_SOCKETS         13U
 
-/* ---------------- NVS Namespaces & Keys (Backwards-Compatible) ---------------- */
-#define LOCK_NVS_NS_CARD              "card"
-#define LOCK_NVS_KEY_CARD_COUNT       "count"
-#define LOCK_NVS_KEY_CARD_IDS         "card_ids"
-#define LOCK_NVS_KEY_CARD_RECS        "card_recs"
+/* ---------------- NVS Namespaces & Keys ---------------- */
+#define LOCK_NVS_NS_AUTH              "lock_auth"
+#define LOCK_NVS_KEY_PIN              "pin"
+#define LOCK_NVS_KEY_CARDS            "cards"
 
-#define LOCK_NVS_NS_TOUCH             "touch"
-#define LOCK_NVS_KEY_TOUCH_PASSCODE   "touch_password"
-
-#define LOCK_NVS_NS_WIFI              "wifi"
-#define LOCK_NVS_KEY_WIFI_SSID        "wifi_ssid"
-#define LOCK_NVS_KEY_WIFI_PASS        "wifi_pass"
+#define LOCK_NVS_NS_NET               "lock_net"
+#define LOCK_NVS_KEY_AP_CFG           "ap_cfg"
 
 /* ---------------- FreeRTOS Task Stacks & Priorities ---------------- */
 #define LOCK_TASK_STACK_BATTERY       3072U

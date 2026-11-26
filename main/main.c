@@ -58,6 +58,7 @@ void app_main(void)
     report_step("Wi-Fi SoftAP + DNS", net_wifi_init_softap(on_wifi_sta_changed, NULL));
     report_step("Web Portal", net_web_portal_start(on_ws_clients_changed, NULL));
 
+    app_lock_mgr_on_wifi_ready();
     app_lock_mgr_register_net_cb(net_web_portal_on_lock_event, NULL);
 
     const svc_power_participant_t web_pwr = {

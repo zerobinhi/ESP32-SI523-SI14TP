@@ -106,22 +106,22 @@ static uint8_t ascii_glyph_metrics(char chr, uint8_t size, const uint8_t **out_f
     switch (size)
     {
     case 12:
-        *out_font = c_chFont1206[idx];
+        *out_font = k_oled_font_1206[idx];
         *out_w = 6;
         *out_h = 12;
         return 12;
     case 16:
-        *out_font = c_chFont1608[idx];
+        *out_font = k_oled_font_1608[idx];
         *out_w = 8;
         *out_h = 16;
         return 16;
     case 24:
-        *out_font = c_chFont1612[idx];
+        *out_font = k_oled_font_1612[idx];
         *out_w = 12;
         *out_h = 16;
         return 16;
     case 32:
-        *out_font = c_chFont3216[idx];
+        *out_font = k_oled_font_3216[idx];
         *out_w = 16;
         *out_h = 32;
         return 32;
@@ -584,12 +584,12 @@ void drv_oled_canvas_show_string(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH],
 void drv_oled_canvas_show_chinese(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], int16_t x, int16_t y,
                                   uint16_t idx, uint8_t color)
 {
-    if (canvas == NULL || idx >= Hzk_char_count)
+    if (canvas == NULL || idx >= k_oled_hz_count)
     {
         return;
     }
 
-    const uint8_t *glyph = Hzk[idx];
+    const uint8_t *glyph = k_oled_hz_glyphs[idx];
     for (uint8_t block = 0; block < 2; block++)
     {
         const uint8_t *data_ptr = glyph + (block * 16);
@@ -641,10 +641,10 @@ int16_t drv_oled_fonts_find_chinese(const char *utf8_char)
     }
 
     size_t target_len = utf8_char_byte_len((uint8_t)utf8_char[0]);
-    const char *p = Hzk_chars;
+    const char *p = k_oled_hz_chars;
     int16_t idx = 0;
 
-    while (*p != '\0' && (size_t)idx < Hzk_char_count)
+    while (*p != '\0' && (size_t)idx < k_oled_hz_count)
     {
         size_t len = utf8_char_byte_len((uint8_t)*p);
         if (len == target_len && memcmp(p, utf8_char, len) == 0)
