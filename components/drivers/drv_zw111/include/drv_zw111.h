@@ -103,6 +103,11 @@ esp_err_t drv_zw111_deinit(void);
 bool drv_zw111_is_active(void);
 
 /**
+ * @brief Query whether interactive fingerprint enrollment is currently active.
+ */
+bool drv_zw111_is_enrolling(void);
+
+/**
  * @brief Return thread-safe count of templates cached from the sensor index table.
  */
 uint8_t drv_zw111_get_finger_count(void);

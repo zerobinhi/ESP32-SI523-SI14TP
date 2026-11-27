@@ -115,11 +115,6 @@ size_t app_lock_mgr_get_finger_ids_snapshot(uint8_t *out_ids, size_t max_count);
 void app_lock_mgr_notify_settings_saved(bool success);
 
 /**
- * @brief Return remaining local authentication lockout seconds (0 if not locked out).
- */
-uint32_t app_lock_mgr_get_lockout_remain_sec(void);
-
-/**
  * @brief Re-baseline Si523 ACD once Wi-Fi SoftAP TX beacons are active.
  */
 void app_lock_mgr_on_wifi_ready(void);

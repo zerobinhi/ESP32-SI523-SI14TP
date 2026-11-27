@@ -122,21 +122,25 @@ static const char *TAG = "drv_si523";
 #define SI523_ACD_RETRY_DELTA_STEP    4U
 #define SI523_ACD_WDT_CNT_DEFAULT     0xFFU
 #define SI523_ACD_ARI_CFG_DEFAULT     0x00U
-#define SI523_ACD_ACC_CFG_DEFAULT     0x44U
+#define SI523_ACD_ACC_CFG_DEFAULT     0x40U /* ACCEn=1 (!=0x55) with reserved bits [5:0]=0 (Table 7-33) */
 #define SI523_ACD_ACC_CLEAR_VAL       0x55U
 #define SI523_ACD_RF_LOW_DET_DEFAULT  0x01U
-#define SI523_ACD_IRQ_EN_DEFAULT      0x0AU
+#define SI523_ACD_IRQ_EN_DEFAULT      0x00U /* 0F_O: keep OSCMon/RFLow/RFEx IRQs masked on IRQ pin (demo 0x00) */
+#define SI523_ACD_IRQ_FLAG_CLEAR      0x0BU /* 0F_P: set3=0 clears OSCMonIrq|RFLowIrq|RFExIrq flags */
 
 #define SI523_RAW_CMD_POLL_TICKS      6U
 #define SI523_CRC_POLL_LIMIT          32U
 #define SI523_READ_RETRY_PER_IRQ      2U
 #define SI523_RECALIB_FAIL_THRESHOLD  3U
 #define SI523_GSN_NOMINAL             8U
+#define SI523_TASK_STOP_WAIT_MS       500U
 
 static SemaphoreHandle_t s_irq_sem = NULL;
+static SemaphoreHandle_t s_done_sem = NULL;
 static i2c_master_dev_handle_t s_i2c_dev = NULL;
 static TaskHandle_t s_reader_task = NULL;
 static bool s_isr_attached = false;
+static volatile bool s_running = false;
 static volatile bool s_rf_busy = false;
 static volatile bool s_recalib_pending = false;
 
@@ -172,31 +176,46 @@ static esp_err_t write_reg(uint8_t reg, uint8_t data)
     return err;
 }
 
-static uint8_t read_reg(uint8_t reg)
+static esp_err_t read_reg_checked(uint8_t reg, uint8_t *out_val)
 {
-    if (s_i2c_dev == NULL)
+    if (s_i2c_dev == NULL || out_val == NULL)
     {
-        return 0;
+        return ESP_ERR_INVALID_STATE;
     }
     uint8_t data = 0;
     esp_err_t err = i2c_master_transmit_receive(s_i2c_dev, &reg, 1, &data, 1, LOCK_I2C_TIMEOUT_MS);
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "Read reg 0x%02X failed (%s)", reg, esp_err_to_name(err));
+        return err;
     }
+    *out_val = data;
+    return ESP_OK;
+}
+
+static uint8_t read_reg(uint8_t reg)
+{
+    uint8_t data = 0;
+    (void)read_reg_checked(reg, &data);
     return data;
 }
 
 static void set_bit_mask(uint8_t reg, uint8_t mask)
 {
-    uint8_t tmp = read_reg(reg);
-    (void)write_reg(reg, (uint8_t)(tmp | mask));
+    uint8_t tmp = 0;
+    if (read_reg_checked(reg, &tmp) == ESP_OK)
+    {
+        (void)write_reg(reg, (uint8_t)(tmp | mask));
+    }
 }
 
 static void clear_bit_mask(uint8_t reg, uint8_t mask)
 {
-    uint8_t tmp = read_reg(reg);
-    (void)write_reg(reg, (uint8_t)(tmp & (~mask)));
+    uint8_t tmp = 0;
+    if (read_reg_checked(reg, &tmp) == ESP_OK)
+    {
+        (void)write_reg(reg, (uint8_t)(tmp & (~mask)));
+    }
 }
 
 static void hard_reset(void)
@@ -209,7 +228,11 @@ static void hard_reset(void)
 
 static bool probe_chip(void)
 {
-    uint8_t ver = read_reg(SI523_REG_VERSION);
+    uint8_t ver = 0;
+    if (read_reg_checked(SI523_REG_VERSION, &ver) != ESP_OK)
+    {
+        return false;
+    }
     ESP_LOGI(TAG, "Si523 chip version=0x%02X", ver);
     return (ver != 0x00U && ver != 0xFFU);
 }
@@ -335,18 +358,25 @@ static uint8_t transceive_cmd(uint8_t cmd, const uint8_t *in_buf, uint8_t in_len
     }
 
     /* Yield one tick per check so Si523's 25ms HW timer completes cleanly without starving OLED I2C */
+    bool i2c_err = false;
     do
     {
         vTaskDelay(1);
-        reg_val = read_reg(SI523_REG_COM_IRQ);
+        if (read_reg_checked(SI523_REG_COM_IRQ, &reg_val) != ESP_OK)
+        {
+            i2c_err = true;
+            break;
+        }
         timeout--;
     } while ((timeout != 0U) && !(reg_val & SI523_COM_IRQ_TIMER_BIT) && !(reg_val & wait_for));
 
     clear_bit_mask(SI523_REG_BIT_FRAMING, SI523_BIT_FRAMING_START);
 
-    if ((reg_val & (wait_for | SI523_COM_IRQ_TIMER_BIT)) != 0U)
+    uint8_t err_reg = 0;
+    if (!i2c_err && ((reg_val & (wait_for | SI523_COM_IRQ_TIMER_BIT)) != 0U) &&
+        read_reg_checked(SI523_REG_ERROR, &err_reg) == ESP_OK)
     {
-        if ((read_reg(SI523_REG_ERROR) & SI523_ERR_FLAG_MASK) == 0U)
+        if ((err_reg & SI523_ERR_FLAG_MASK) == 0U)
         {
             if ((reg_val & irq_en & SI523_COM_IRQ_TIMER_BIT) != 0U)
             {
@@ -357,21 +387,35 @@ static uint8_t transceive_cmd(uint8_t cmd, const uint8_t *in_buf, uint8_t in_len
                 ret_status = SI523_RF_OK;
                 if (cmd == SI523_CMD_TRANSCEIVE)
                 {
-                    uint8_t fifo_cnt = read_reg(SI523_REG_FIFO_LEVEL);
-                    uint8_t last_bits = read_reg(SI523_REG_CONTROL) & 0x07U;
-                    if (fifo_cnt > 0U)
+                    uint8_t fifo_cnt = 0;
+                    uint8_t ctrl_reg = 0;
+                    if (read_reg_checked(SI523_REG_FIFO_LEVEL, &fifo_cnt) == ESP_OK &&
+                        read_reg_checked(SI523_REG_CONTROL, &ctrl_reg) == ESP_OK)
                     {
-                        *out_bits = (last_bits != 0U)
-                                        ? ((uint32_t)(fifo_cnt - 1U) * 8U + last_bits)
-                                        : ((uint32_t)fifo_cnt * 8U);
-                        if (fifo_cnt > SI523_MAX_RLEN)
+                        uint8_t last_bits = ctrl_reg & 0x07U;
+                        if (fifo_cnt > 0U)
                         {
-                            fifo_cnt = SI523_MAX_RLEN;
+                            *out_bits = (last_bits != 0U)
+                                            ? ((uint32_t)(fifo_cnt - 1U) * 8U + last_bits)
+                                            : ((uint32_t)fifo_cnt * 8U);
+                            if (fifo_cnt > SI523_MAX_RLEN)
+                            {
+                                fifo_cnt = SI523_MAX_RLEN;
+                            }
+                            for (uint8_t i = 0; i < fifo_cnt; i++)
+                            {
+                                if (read_reg_checked(SI523_REG_FIFO_DATA, &out_buf[i]) != ESP_OK)
+                                {
+                                    ret_status = SI523_RF_ERR;
+                                    *out_bits = 0;
+                                    break;
+                                }
+                            }
                         }
-                        for (uint8_t i = 0; i < fifo_cnt; i++)
-                        {
-                            out_buf[i] = read_reg(SI523_REG_FIFO_DATA);
-                        }
+                    }
+                    else
+                    {
+                        ret_status = SI523_RF_ERR;
                     }
                 }
             }
@@ -802,7 +846,7 @@ static void acd_arm(void)
 {
     (void)write_reg(SI523_REG_COM_IRQ, 0x7FU);
     (void)write_reg(SI523_REG_DIV_IRQ, 0x7FU);
-    write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_EN_DEFAULT);
+    write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_FLAG_CLEAR);
     write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CLEAR_VAL);
 
     write_acd_reg(SI523_ACD_REG_RCCFG1, SI523_ACD_RCCFG1_DEFAULT);
@@ -854,7 +898,7 @@ static uint8_t process_acd_irq(void)
     }
 
     (void)write_reg(SI523_REG_DIV_IRQ, 0x60U);
-    write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_EN_DEFAULT);
+    write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_FLAG_CLEAR);
     write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CLEAR_VAL);
     return 0;
 }
@@ -930,11 +974,15 @@ static void si523_task(void *arg)
     (void)gpio_set_intr_type(LOCK_SI523_INT_PIN, GPIO_INTR_NEGEDGE);
     (void)gpio_intr_enable(LOCK_SI523_INT_PIN);
 
-    while (1)
+    while (s_running)
     {
         if (xSemaphoreTake(s_irq_sem, portMAX_DELAY) != pdTRUE)
         {
             continue;
+        }
+        if (!s_running)
+        {
+            break;
         }
 
         s_rf_busy = true;
@@ -946,7 +994,10 @@ static void si523_task(void *arg)
             s_recalib_pending = false;
             ESP_LOGI(TAG, "Running deferred post-Wi-Fi ACD baseline calibration");
             vTaskDelay(pdMS_TO_TICKS(120));
-            enter_acd_mode(true);
+            if (s_running)
+            {
+                enter_acd_mode(true);
+            }
         }
         else
         {
@@ -967,17 +1018,27 @@ static void si523_task(void *arg)
             }
         }
 
-        if (gpio_get_level(LOCK_SI523_INT_PIN) == 0)
+        if (s_running && gpio_get_level(LOCK_SI523_INT_PIN) == 0)
         {
             ESP_LOGW(TAG, "INT pin still low after ACD entry, re-arming");
             acd_arm();
         }
 
         xSemaphoreTake(s_irq_sem, 0);
-        (void)gpio_set_intr_type(LOCK_SI523_INT_PIN, GPIO_INTR_NEGEDGE);
-        (void)gpio_intr_enable(LOCK_SI523_INT_PIN);
+        if (s_running)
+        {
+            (void)gpio_set_intr_type(LOCK_SI523_INT_PIN, GPIO_INTR_NEGEDGE);
+            (void)gpio_intr_enable(LOCK_SI523_INT_PIN);
+        }
         s_rf_busy = false;
     }
+
+    s_reader_task = NULL;
+    if (s_done_sem != NULL)
+    {
+        xSemaphoreGive(s_done_sem);
+    }
+    vTaskDelete(NULL);
 }
 
 esp_err_t drv_si523_init(drv_si523_card_cb_t cb, void *user_ctx)
@@ -989,10 +1050,16 @@ esp_err_t drv_si523_init(drv_si523_card_cb_t cb, void *user_ctx)
 
     s_card_cb = cb;
     s_card_ctx = user_ctx;
+    s_running = false;
 
     esp_err_t ret = ESP_OK;
     s_irq_sem = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(s_irq_sem != NULL, ESP_ERR_NO_MEM, TAG, "IRQ semaphore alloc failed");
+    s_done_sem = xSemaphoreCreateBinary();
+    if (s_irq_sem == NULL || s_done_sem == NULL)
+    {
+        ret = ESP_ERR_NO_MEM;
+        goto cleanup;
+    }
 
     i2c_master_bus_handle_t bus = NULL;
     ESP_GOTO_ON_ERROR(bsp_board_i2c_bus_get(&bus), cleanup, TAG, "I2C bus get failed");
@@ -1026,10 +1093,12 @@ esp_err_t drv_si523_init(drv_si523_card_cb_t cb, void *user_ctx)
     acd_auto_calc();
     acd_arm();
 
+    s_running = true;
     if (xTaskCreate(si523_task, "drv_si523", LOCK_TASK_STACK_SI523,
                     NULL, LOCK_TASK_PRIO_SI523, &s_reader_task) != pdPASS)
     {
         ESP_LOGE(TAG, "Failed to create drv_si523 task");
+        s_running = false;
         ret = ESP_ERR_NO_MEM;
         goto cleanup;
     }
@@ -1044,21 +1113,36 @@ cleanup:
 
 esp_err_t drv_si523_deinit(void)
 {
-    if (s_reader_task != NULL)
-    {
-        vTaskDelete(s_reader_task);
-        s_reader_task = NULL;
-    }
+    s_running = false;
     if (s_isr_attached)
     {
         (void)gpio_intr_disable(LOCK_SI523_INT_PIN);
         (void)gpio_isr_handler_remove(LOCK_SI523_INT_PIN);
         s_isr_attached = false;
     }
+    if (s_reader_task != NULL)
+    {
+        if (s_irq_sem != NULL)
+        {
+            xSemaphoreGive(s_irq_sem);
+        }
+        if (s_done_sem != NULL &&
+            xSemaphoreTake(s_done_sem, pdMS_TO_TICKS(SI523_TASK_STOP_WAIT_MS)) != pdTRUE &&
+            s_reader_task != NULL)
+        {
+            vTaskDelete(s_reader_task);
+            s_reader_task = NULL;
+        }
+    }
     if (s_i2c_dev != NULL)
     {
         (void)i2c_master_bus_rm_device(s_i2c_dev);
         s_i2c_dev = NULL;
+    }
+    if (s_done_sem != NULL)
+    {
+        vSemaphoreDelete(s_done_sem);
+        s_done_sem = NULL;
     }
     if (s_irq_sem != NULL)
     {

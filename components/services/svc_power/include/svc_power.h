@@ -44,6 +44,7 @@ typedef struct
     gpio_num_t wakeup_gpio;                 /**< GPIO_NUM_NC if no wakeup pin */
     gpio_int_type_t wakeup_level;           /**< Light sleep wakeup level (LOW_LEVEL / HIGH_LEVEL) */
     gpio_int_type_t active_edge;            /**< Normal runtime edge interrupt mode */
+    bool pulse_wakeup;                      /**< True if IRQ is a brief pulse (~8ms) that may return idle before wake sampling */
     svc_power_busy_fn_t is_busy;            /**< Optional activity/busy blocker */
     svc_power_pre_sleep_fn_t on_pre_sleep;  /**< Optional suspend hook before sleep */
     svc_power_post_wake_fn_t on_post_wake;  /**< Optional resume hook after sleep */
@@ -75,6 +76,18 @@ void svc_power_touch_activity(void);
  * @brief Retrieve the latest activity timestamp in microseconds since boot (thread-safe).
  */
 int64_t svc_power_get_last_activity_us(void);
+
+/**
+ * @brief Request immediate entry into Light Sleep without waiting for the idle timeout.
+ *
+ * @return esp_err_t ESP_OK if the power task was signaled, ESP_ERR_INVALID_STATE if not running.
+ */
+esp_err_t svc_power_request_sleep_now(void);
+
+/**
+ * @brief Return true while processing a manual immediate sleep transition.
+ */
+bool svc_power_is_manual_sleep(void);
 
 #ifdef __cplusplus
 }

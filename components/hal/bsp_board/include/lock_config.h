@@ -12,6 +12,10 @@
 
 #include "sdkconfig.h"
 
+#ifdef CONFIG_LOCK_I2C_PORT
+#define LOCK_HAS_LOCK_KCONFIG 1
+#endif
+
 /* ---------------- Fallback guards for standalone static analysis ---------------- */
 #ifndef CONFIG_LOCK_I2C_PORT
 #define CONFIG_LOCK_I2C_PORT 0
@@ -85,6 +89,9 @@
 #ifndef CONFIG_LOCK_IDLE_SLEEP_SEC
 #define CONFIG_LOCK_IDLE_SLEEP_SEC 120
 #endif
+#if !defined(LOCK_HAS_LOCK_KCONFIG) && !defined(CONFIG_LOCK_WIFI_STOP_ON_SLEEP)
+#define CONFIG_LOCK_WIFI_STOP_ON_SLEEP 1
+#endif
 #ifndef CONFIG_LOCK_DEFAULT_AP_SSID
 #define CONFIG_LOCK_DEFAULT_AP_SSID "ESP32SmartLock"
 #endif
@@ -155,17 +162,22 @@
 #define LOCK_DEFAULT_PASSCODE         CONFIG_LOCK_DEFAULT_PASSCODE
 #define LOCK_UNLOCK_HOLD_MS           CONFIG_LOCK_UNLOCK_HOLD_MS
 #define LOCK_IDLE_SLEEP_SEC           CONFIG_LOCK_IDLE_SLEEP_SEC
-#define LOCK_PIN_INPUT_TIMEOUT_MS     8000U
-#define LOCK_CARD_ENROLL_TIMEOUT_MS   30000U
-#define LOCK_AUTH_MAX_FAILS           5U
-#define LOCK_AUTH_LOCKOUT_SEC         30U
-#define LOCK_PWR_MAX_PARTICIPANTS     8U
+#define LOCK_PIN_INPUT_TIMEOUT_MS         8000U
+#define LOCK_MANUAL_SLEEP_STAR_TAPS       3U
+#define LOCK_MANUAL_SLEEP_TAP_WINDOW_MS   1500LL
+#define LOCK_CARD_ENROLL_TIMEOUT_MS       30000U
+#define LOCK_PWR_MAX_PARTICIPANTS         8U
 
 /* ---------------- Network & Web Portal Limits ---------------- */
 #define LOCK_DEFAULT_AP_SSID          CONFIG_LOCK_DEFAULT_AP_SSID
 #define LOCK_DEFAULT_AP_PASS          CONFIG_LOCK_DEFAULT_AP_PASS
 #define LOCK_AP_CHANNEL               CONFIG_LOCK_AP_CHANNEL
 #define LOCK_AP_MAX_STA               CONFIG_LOCK_AP_MAX_STA
+#ifdef CONFIG_LOCK_WIFI_STOP_ON_SLEEP
+#define LOCK_WIFI_STOP_ON_SLEEP       1
+#else
+#define LOCK_WIFI_STOP_ON_SLEEP       0
+#endif
 #define LOCK_AP_MAX_SSID_LEN          31U
 #define LOCK_AP_SSID_BUF_LEN          32U
 #define LOCK_AP_MIN_PASS_LEN          8U
@@ -180,7 +192,7 @@
 #define LOCK_SPIFFS_MAX_FILES         5
 #define LOCK_INDEX_HTML_MAX_SIZE      65536U
 
-#define LOCK_WS_RECV_BUFFER_SIZE      256U
+#define LOCK_WS_RECV_BUFFER_SIZE      512U
 #define LOCK_WS_MAX_CLIENTS           5U
 #define LOCK_HTTP_STREAM_CHUNK_SIZE   1024U
 #define LOCK_HTTP_MAX_SOCKETS         13U

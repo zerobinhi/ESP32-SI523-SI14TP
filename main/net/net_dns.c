@@ -9,6 +9,7 @@
 #include <esp_check.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <lwip/sockets.h>
 #include <stdlib.h>
@@ -16,8 +17,10 @@
 
 static const char *TAG = "net_dns";
 
-#define NET_DNS_PORT        53
-#define NET_DNS_MAX_PKT     256U
+#define NET_DNS_PORT           53
+#define NET_DNS_MAX_PKT        256U
+#define NET_DNS_RECV_TMO_US    500000L
+#define NET_DNS_STOP_WAIT_MS   1500U
 #define NET_DNS_QR_MASK     0x8000U
 #define NET_DNS_OPCODE_MASK 0x7800U
 #define NET_DNS_TYPE_A      0x0001U
@@ -52,8 +55,8 @@ typedef struct __attribute__((__packed__))
 struct net_dns_server
 {
     volatile bool started;
-    int sock;
     TaskHandle_t task;
+    SemaphoreHandle_t done_sem;
     int num_of_entries;
     net_dns_entry_t entry[];
 };
@@ -210,13 +213,20 @@ static void dns_task(void *arg)
             ESP_LOGE(TAG, "Socket create failed (errno=%d)", errno);
             break;
         }
-        handle->sock = sock;
+
+        struct timeval rcv_tmo = {
+            .tv_sec = 0,
+            .tv_usec = NET_DNS_RECV_TMO_US,
+        };
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tmo, sizeof(rcv_tmo)) < 0)
+        {
+            ESP_LOGW(TAG, "SO_RCVTIMEO failed (errno=%d)", errno);
+        }
 
         if (bind(sock, (struct sockaddr *)&dest, sizeof(dest)) < 0)
         {
             ESP_LOGE(TAG, "Socket bind failed (errno=%d)", errno);
             close(sock);
-            handle->sock = -1;
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -224,11 +234,15 @@ static void dns_task(void *arg)
 
         while (handle->started)
         {
-            struct sockaddr_in6 src_addr;
+            struct sockaddr_in src_addr;
             socklen_t socklen = sizeof(src_addr);
             int len = recvfrom(sock, rx_buf, sizeof(rx_buf), 0, (struct sockaddr *)&src_addr, &socklen);
             if (len < 0)
             {
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    continue;
+                }
                 if (handle->started)
                 {
                     ESP_LOGE(TAG, "recvfrom failed (errno=%d)", errno);
@@ -247,14 +261,14 @@ static void dns_task(void *arg)
             }
         }
 
-        if (handle->sock != -1)
-        {
-            close(handle->sock);
-            handle->sock = -1;
-        }
+        close(sock);
     }
 
     handle->task = NULL;
+    if (handle->done_sem != NULL)
+    {
+        xSemaphoreGive(handle->done_sem);
+    }
     vTaskDelete(NULL);
 }
 
@@ -266,8 +280,14 @@ net_dns_handle_t net_dns_start(const net_dns_config_t *config)
                                         (size_t)config->num_of_entries * sizeof(net_dns_entry_t));
     ESP_RETURN_ON_FALSE(handle != NULL, NULL, TAG, "No memory for DNS handle");
 
+    handle->done_sem = xSemaphoreCreateBinary();
+    if (handle->done_sem == NULL)
+    {
+        free(handle);
+        return NULL;
+    }
+
     handle->started = true;
-    handle->sock = -1;
     handle->num_of_entries = config->num_of_entries;
     memcpy(handle->entry, config->item, (size_t)config->num_of_entries * sizeof(net_dns_entry_t));
 
@@ -275,6 +295,7 @@ net_dns_handle_t net_dns_start(const net_dns_config_t *config)
                     LOCK_TASK_PRIO_DNS, &handle->task) != pdPASS)
     {
         ESP_LOGE(TAG, "Failed to create net_dns task");
+        vSemaphoreDelete(handle->done_sem);
         free(handle);
         return NULL;
     }
@@ -288,15 +309,15 @@ void net_dns_stop(net_dns_handle_t handle)
         return;
     }
     handle->started = false;
-    if (handle->sock != -1)
+    if (handle->done_sem != NULL)
     {
-        close(handle->sock);
-        handle->sock = -1;
-    }
-    if (handle->task != NULL)
-    {
-        vTaskDelete(handle->task);
-        handle->task = NULL;
+        if (xSemaphoreTake(handle->done_sem, pdMS_TO_TICKS(NET_DNS_STOP_WAIT_MS)) != pdTRUE)
+        {
+            ESP_LOGE(TAG, "Timed out waiting for net_dns task shutdown");
+            return;
+        }
+        vSemaphoreDelete(handle->done_sem);
+        handle->done_sem = NULL;
     }
     free(handle);
 }

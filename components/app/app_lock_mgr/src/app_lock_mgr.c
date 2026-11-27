@@ -35,12 +35,21 @@ static esp_timer_handle_t s_card_enroll_timer = NULL;
 static char s_pin_buf[LOCK_PASSCODE_BUF_LEN] = {0};
 static uint8_t s_pin_len = 0;
 static int64_t s_pin_last_ms = 0;
+static uint8_t s_star_tap_count = 0;
+static int64_t s_star_last_ms = 0;
 static bool s_card_enroll_active = false;
-static uint8_t s_auth_fail_count = 0;
-static int64_t s_lockout_until_us = 0;
 
 static app_lock_net_cb_t s_net_cb = NULL;
 static void *s_net_ctx = NULL;
+
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0U)
+    {
+        *p++ = 0U;
+    }
+}
 
 static void mgr_lock(void)
 {
@@ -56,6 +65,14 @@ static void mgr_unlock(void)
     {
         xSemaphoreGive(s_mgr_mutex);
     }
+}
+
+static void reset_star_tap_counter(void)
+{
+    mgr_lock();
+    s_star_tap_count = 0U;
+    s_star_last_ms = 0;
+    mgr_unlock();
 }
 
 static void emit_net_op(const char *msg, bool ok)
@@ -92,18 +109,6 @@ static const char *auth_src_name(app_ui_auth_src_t src)
     }
 }
 
-static uint32_t get_lockout_remain_sec_locked(void)
-{
-    int64_t now_us = esp_timer_get_time();
-    if (s_lockout_until_us <= now_us)
-    {
-        s_lockout_until_us = 0;
-        return 0U;
-    }
-    int64_t rem_us = s_lockout_until_us - now_us;
-    return (uint32_t)((rem_us + 999999LL) / 1000000LL);
-}
-
 static void stop_card_enroll_timer(void)
 {
     if (s_card_enroll_timer != NULL)
@@ -138,15 +143,10 @@ static void card_enroll_timeout_cb(void *arg)
     }
 }
 
-static esp_err_t execute_unlock_feedback(app_ui_auth_src_t src, bool ok, bool track_fail, int16_t detail_id)
+static esp_err_t execute_unlock_feedback(app_ui_auth_src_t src, bool ok, int16_t detail_id)
 {
     if (ok)
     {
-        mgr_lock();
-        s_auth_fail_count = 0U;
-        s_lockout_until_us = 0;
-        mgr_unlock();
-
         ESP_LOGI(TAG, "%s verified -> unlocking door (%ums)", auth_src_name(src), LOCK_UNLOCK_HOLD_MS);
         esp_err_t lock_err = drv_lock_unlock(LOCK_UNLOCK_HOLD_MS);
         if (lock_err != ESP_OK)
@@ -161,38 +161,9 @@ static esp_err_t execute_unlock_feedback(app_ui_auth_src_t src, bool ok, bool tr
         return ESP_OK;
     }
 
-    uint32_t lockout_sec = 0U;
-    uint8_t fail_cnt = 0U;
-    if (track_fail)
-    {
-        mgr_lock();
-        if (s_auth_fail_count < UINT8_MAX)
-        {
-            s_auth_fail_count++;
-        }
-        fail_cnt = s_auth_fail_count;
-        if (s_auth_fail_count >= LOCK_AUTH_MAX_FAILS)
-        {
-            s_auth_fail_count = 0U;
-            s_lockout_until_us = esp_timer_get_time() + ((int64_t)LOCK_AUTH_LOCKOUT_SEC * 1000000LL);
-            lockout_sec = LOCK_AUTH_LOCKOUT_SEC;
-        }
-        mgr_unlock();
-    }
-
     (void)drv_buzzer_play(DRV_BUZZER_PATTERN_AUTH_FAIL);
-    if (lockout_sec > 0U)
-    {
-        ESP_LOGW(TAG, "%s verification failed (%u/%u) -> auth lockout %lus",
-                 auth_src_name(src), fail_cnt, (unsigned)LOCK_AUTH_MAX_FAILS, (unsigned long)lockout_sec);
-        app_ui_show_auth_locked(lockout_sec);
-        emit_net_op("auth_locked", false);
-    }
-    else
-    {
-        ESP_LOGW(TAG, "%s verification failed", auth_src_name(src));
-        app_ui_show_unlock_result(src, false, detail_id);
-    }
+    ESP_LOGW(TAG, "%s verification failed", auth_src_name(src));
+    app_ui_show_unlock_result(src, false, detail_id);
     return ESP_OK;
 }
 
@@ -201,7 +172,7 @@ static void reset_pin_buffer(void)
     mgr_lock();
     s_pin_len = 0U;
     s_pin_last_ms = 0;
-    memset(s_pin_buf, 0, sizeof(s_pin_buf));
+    secure_zero(s_pin_buf, sizeof(s_pin_buf));
     mgr_unlock();
 }
 
@@ -233,26 +204,59 @@ static void on_keypad_key(char key, void *ctx)
 {
     (void)ctx;
     svc_power_touch_activity();
-    ESP_LOGI(TAG, "Keypad input '%c'", key);
+    char logged_key = (key >= '0' && key <= '9') ? '*' : key;
+    ESP_LOGD(TAG, "Keypad input '%c'", logged_key);
+
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
 
     if (key == '*')
     {
         reset_pin_buffer();
+
+        uint8_t star_taps = 0U;
+        mgr_lock();
+        if (s_star_tap_count == 0U || s_star_last_ms <= 0 ||
+            (now_ms - s_star_last_ms) > (int64_t)LOCK_MANUAL_SLEEP_TAP_WINDOW_MS)
+        {
+            s_star_tap_count = 1U;
+        }
+        else if (s_star_tap_count < UINT8_MAX)
+        {
+            s_star_tap_count++;
+        }
+        s_star_last_ms = now_ms;
+        star_taps = s_star_tap_count;
+        mgr_unlock();
+
+        if (star_taps >= LOCK_MANUAL_SLEEP_STAR_TAPS)
+        {
+            reset_star_tap_counter();
+            app_lock_mgr_cancel_add_card();
+            if (drv_zw111_is_enrolling())
+            {
+                (void)drv_zw111_request_cancel_enroll();
+            }
+            (void)drv_buzzer_play(DRV_BUZZER_PATTERN_KEY_CLEAR);
+            esp_err_t sleep_err = svc_power_request_sleep_now();
+            if (sleep_err == ESP_OK)
+            {
+                ESP_LOGI(TAG, "Manual sleep triggered via %u consecutive '*' keys",
+                         (unsigned)LOCK_MANUAL_SLEEP_STAR_TAPS);
+            }
+            else
+            {
+                ESP_LOGW(TAG, "Manual sleep request rejected (%s)", esp_err_to_name(sleep_err));
+                app_ui_show_pin_cleared();
+            }
+            return;
+        }
+
         (void)drv_buzzer_play(DRV_BUZZER_PATTERN_KEY_CLEAR);
         app_ui_show_pin_cleared();
         return;
     }
 
-    uint32_t remain_sec = app_lock_mgr_get_lockout_remain_sec();
-    if (remain_sec > 0U)
-    {
-        reset_pin_buffer();
-        (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
-        app_ui_show_auth_locked(remain_sec);
-        return;
-    }
-
-    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    reset_star_tap_counter();
 
     if (key >= '0' && key <= '9')
     {
@@ -263,7 +267,7 @@ static void on_keypad_key(char key, void *ctx)
         if (s_pin_len > 0U && (now_ms - s_pin_last_ms) >= (int64_t)LOCK_PIN_INPUT_TIMEOUT_MS)
         {
             s_pin_len = 0U;
-            memset(s_pin_buf, 0, sizeof(s_pin_buf));
+            secure_zero(s_pin_buf, sizeof(s_pin_buf));
         }
         if (s_pin_len < LOCK_PASSCODE_LEN)
         {
@@ -287,7 +291,7 @@ static void on_keypad_key(char key, void *ctx)
         if (s_pin_len > 0U && (now_ms - s_pin_last_ms) >= (int64_t)LOCK_PIN_INPUT_TIMEOUT_MS)
         {
             s_pin_len = 0U;
-            memset(s_pin_buf, 0, sizeof(s_pin_buf));
+            secure_zero(s_pin_buf, sizeof(s_pin_buf));
         }
         prev_len = s_pin_len;
         if (s_pin_len == LOCK_PASSCODE_LEN)
@@ -296,13 +300,14 @@ static void on_keypad_key(char key, void *ctx)
         }
         s_pin_len = 0U;
         s_pin_last_ms = 0;
-        memset(s_pin_buf, 0, sizeof(s_pin_buf));
+        secure_zero(s_pin_buf, sizeof(s_pin_buf));
         mgr_unlock();
 
         if (prev_len == LOCK_PASSCODE_LEN)
         {
             bool matched = app_cred_verify_passcode(submitted);
-            (void)execute_unlock_feedback(APP_UI_AUTH_PASSWORD, matched, true, -1);
+            secure_zero(submitted, sizeof(submitted));
+            (void)execute_unlock_feedback(APP_UI_AUTH_PASSWORD, matched, -1);
         }
         else
         {
@@ -317,6 +322,7 @@ static void on_card_scanned(const uint8_t *uid, uint8_t uid_len, void *ctx)
 {
     (void)ctx;
     svc_power_touch_activity();
+    reset_star_tap_counter();
 
     if (!app_cred_is_valid_card_uid(uid, uid_len))
     {
@@ -372,16 +378,8 @@ static void on_card_scanned(const uint8_t *uid, uint8_t uid_len, void *ctx)
         return;
     }
 
-    uint32_t remain_sec = app_lock_mgr_get_lockout_remain_sec();
-    if (remain_sec > 0U)
-    {
-        (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
-        app_ui_show_auth_locked(remain_sec);
-        return;
-    }
-
     bool recognized = app_cred_verify_card(uid, uid_len);
-    (void)execute_unlock_feedback(APP_UI_AUTH_CARD, recognized, true, -1);
+    (void)execute_unlock_feedback(APP_UI_AUTH_CARD, recognized, -1);
 }
 
 static void on_zw111_event(const drv_zw111_event_t *evt, void *ctx)
@@ -395,20 +393,10 @@ static void on_zw111_event(const drv_zw111_event_t *evt, void *ctx)
     switch (evt->type)
     {
     case DRV_ZW111_EVT_TOUCH_WAKEUP:
-    {
         svc_power_touch_activity();
-        uint32_t remain_sec = app_lock_mgr_get_lockout_remain_sec();
-        if (remain_sec > 0U)
-        {
-            (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
-            app_ui_show_auth_locked(remain_sec);
-        }
-        else
-        {
-            app_ui_show_fp_verifying();
-        }
+        reset_star_tap_counter();
+        app_ui_show_fp_verifying();
         break;
-    }
 
     case DRV_ZW111_EVT_INDEX_SYNCED:
         ESP_LOGI(TAG, "Fingerprint sensor index synced (%u templates)", evt->index.count);
@@ -416,20 +404,10 @@ static void on_zw111_event(const drv_zw111_event_t *evt, void *ctx)
         break;
 
     case DRV_ZW111_EVT_VERIFY_RESULT:
-    {
         svc_power_touch_activity();
-        uint32_t remain_sec = app_lock_mgr_get_lockout_remain_sec();
-        if (remain_sec > 0U)
-        {
-            (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
-            app_ui_show_auth_locked(remain_sec);
-            break;
-        }
-        bool has_templates = (drv_zw111_get_finger_count() > 0U);
-        (void)execute_unlock_feedback(APP_UI_AUTH_FINGERPRINT, evt->verify.matched,
-                                      has_templates, evt->verify.finger_id);
+        reset_star_tap_counter();
+        (void)execute_unlock_feedback(APP_UI_AUTH_FINGERPRINT, evt->verify.matched, evt->verify.finger_id);
         break;
-    }
 
     case DRV_ZW111_EVT_VERIFY_TIMEOUT:
         (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
@@ -522,6 +500,7 @@ static esp_err_t pwr_ui_pre_sleep(void *ctx)
 {
     (void)ctx;
     reset_pin_buffer();
+    reset_star_tap_counter();
     app_ui_enter_sleep();
     return ESP_OK;
 }
@@ -530,6 +509,7 @@ static void pwr_ui_post_wake(bool triggered, void *ctx)
 {
     (void)triggered;
     (void)ctx;
+    reset_star_tap_counter();
     app_ui_wake_up();
 }
 
@@ -562,6 +542,10 @@ static void pwr_si523_post_wake(bool triggered, void *ctx)
 static bool pwr_zw111_busy(void *ctx)
 {
     (void)ctx;
+    if (svc_power_is_manual_sleep())
+    {
+        return false;
+    }
     return drv_zw111_is_active();
 }
 
@@ -676,6 +660,7 @@ esp_err_t app_lock_mgr_init(void)
             .wakeup_gpio = LOCK_SI14TP_INT_PIN,
             .wakeup_level = GPIO_INTR_LOW_LEVEL,
             .active_edge = GPIO_INTR_NEGEDGE,
+            .pulse_wakeup = true,
             .on_post_wake = pwr_si14tp_post_wake,
         };
         (void)svc_power_register(&tp_pwr);
@@ -721,7 +706,7 @@ void app_lock_mgr_register_net_cb(app_lock_net_cb_t cb, void *user_ctx)
 esp_err_t app_lock_mgr_remote_unlock(void)
 {
     svc_power_touch_activity();
-    esp_err_t err = execute_unlock_feedback(APP_UI_AUTH_APP, true, false, -1);
+    esp_err_t err = execute_unlock_feedback(APP_UI_AUTH_APP, true, -1);
     emit_net_op("remote_unlock", (err == ESP_OK));
     return err;
 }
@@ -729,6 +714,12 @@ esp_err_t app_lock_mgr_remote_unlock(void)
 esp_err_t app_lock_mgr_start_add_card(void)
 {
     svc_power_touch_activity();
+    if (drv_zw111_is_enrolling())
+    {
+        (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
+        emit_net_op("enroll_busy", false);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (app_cred_get_card_count() >= LOCK_MAX_CARDS)
     {
         mgr_lock();
@@ -810,6 +801,15 @@ esp_err_t app_lock_mgr_clear_cards(void)
 esp_err_t app_lock_mgr_start_enroll_finger(void)
 {
     svc_power_touch_activity();
+    mgr_lock();
+    bool card_enrolling = s_card_enroll_active;
+    mgr_unlock();
+    if (card_enrolling)
+    {
+        (void)drv_buzzer_play(DRV_BUZZER_PATTERN_ERROR_SHORT);
+        emit_net_op("enroll_busy", false);
+        return ESP_ERR_INVALID_STATE;
+    }
     esp_err_t err = drv_zw111_request_enroll();
     if (err == ESP_ERR_NO_MEM)
     {
@@ -864,14 +864,6 @@ void app_lock_mgr_notify_settings_saved(bool success)
 {
     (void)drv_buzzer_play(success ? DRV_BUZZER_PATTERN_KEY_TAP : DRV_BUZZER_PATTERN_ERROR_SHORT);
     app_ui_show_manage_result(APP_UI_MANAGE_SAVE_SETTINGS, success, -1);
-}
-
-uint32_t app_lock_mgr_get_lockout_remain_sec(void)
-{
-    mgr_lock();
-    uint32_t rem = get_lockout_remain_sec_locked();
-    mgr_unlock();
-    return rem;
 }
 
 void app_lock_mgr_on_wifi_ready(void)

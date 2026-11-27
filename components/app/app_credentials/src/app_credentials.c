@@ -29,6 +29,15 @@ static char s_passcode[LOCK_PASSCODE_BUF_LEN] = {0};
 static app_card_record_t s_cards[LOCK_MAX_CARDS] = {0};
 static uint8_t s_card_count = 0;
 
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0U)
+    {
+        *p++ = 0U;
+    }
+}
+
 static void cred_lock(void)
 {
     if (s_cred_mutex != NULL)
@@ -200,20 +209,27 @@ esp_err_t app_cred_init(void)
         (void)persist_cards_locked();
     }
     cred_unlock();
+    secure_zero(loaded_pwd, sizeof(loaded_pwd));
 
     return ESP_OK;
 }
 
 esp_err_t app_cred_deinit(void)
 {
-    if (s_cred_mutex != NULL)
+    SemaphoreHandle_t mtx = s_cred_mutex;
+    if (mtx != NULL)
     {
-        vSemaphoreDelete(s_cred_mutex);
-        s_cred_mutex = NULL;
+        xSemaphoreTake(mtx, portMAX_DELAY);
     }
-    memset(s_passcode, 0, sizeof(s_passcode));
-    memset(s_cards, 0, sizeof(s_cards));
+    secure_zero(s_passcode, sizeof(s_passcode));
+    secure_zero(s_cards, sizeof(s_cards));
     s_card_count = 0U;
+    s_cred_mutex = NULL;
+    if (mtx != NULL)
+    {
+        xSemaphoreGive(mtx);
+        vSemaphoreDelete(mtx);
+    }
     return ESP_OK;
 }
 
@@ -224,9 +240,13 @@ bool app_cred_verify_passcode(const char *candidate)
         return false;
     }
     cred_lock();
-    bool ok = (strcmp(candidate, s_passcode) == 0);
+    uint8_t diff = 0U;
+    for (size_t i = 0; i < LOCK_PASSCODE_LEN; i++)
+    {
+        diff |= (uint8_t)(candidate[i] ^ s_passcode[i]);
+    }
     cred_unlock();
-    return ok;
+    return (diff == 0U);
 }
 
 esp_err_t app_cred_get_passcode(char *out_buf, size_t buf_size)
@@ -367,21 +387,11 @@ app_cred_add_res_t app_cred_add_card(const uint8_t *uid, uint8_t uid_len)
     return res;
 }
 
-bool app_cred_delete_card(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_err)
+static bool delete_card_locked(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_err)
 {
     bool deleted = false;
     esp_err_t err = ESP_ERR_NOT_FOUND;
 
-    if (!app_cred_is_valid_card_uid(uid, uid_len))
-    {
-        if (out_err != NULL)
-        {
-            *out_err = ESP_ERR_INVALID_ARG;
-        }
-        return false;
-    }
-
-    cred_lock();
     uint8_t pos_1based = find_card_locked(uid, uid_len);
     if (pos_1based != 0U)
     {
@@ -407,7 +417,6 @@ bool app_cred_delete_card(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_er
             s_card_count = backup_cnt;
         }
     }
-    cred_unlock();
 
     if (out_err != NULL)
     {
@@ -416,32 +425,52 @@ bool app_cred_delete_card(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_er
     return deleted;
 }
 
-bool app_cred_delete_card_legacy_u64(uint64_t legacy_id, esp_err_t *out_err)
+bool app_cred_delete_card(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_err)
 {
-    app_card_record_t matched = {0};
-    bool found = false;
+    if (!app_cred_is_valid_card_uid(uid, uid_len))
+    {
+        if (out_err != NULL)
+        {
+            *out_err = ESP_ERR_INVALID_ARG;
+        }
+        return false;
+    }
 
     cred_lock();
+    bool deleted = delete_card_locked(uid, uid_len, out_err);
+    cred_unlock();
+    return deleted;
+}
+
+bool app_cred_delete_card_legacy_u64(uint64_t legacy_id, esp_err_t *out_err)
+{
+    bool deleted = false;
+
+    cred_lock();
+    int match_idx = -1;
     for (uint8_t i = 0; i < s_card_count; i++)
     {
         if (record_to_legacy_u64(&s_cards[i]) == legacy_id)
         {
-            matched = s_cards[i];
-            found = true;
+            match_idx = (int)i;
             break;
         }
     }
-    cred_unlock();
-
-    if (!found)
+    if (match_idx < 0)
     {
         if (out_err != NULL)
         {
             *out_err = ESP_ERR_NOT_FOUND;
         }
-        return false;
     }
-    return app_cred_delete_card(matched.uid, matched.uid_len, out_err);
+    else
+    {
+        app_card_record_t matched = s_cards[match_idx];
+        deleted = delete_card_locked(matched.uid, matched.uid_len, out_err);
+    }
+    cred_unlock();
+
+    return deleted;
 }
 
 esp_err_t app_cred_clear_cards(void)

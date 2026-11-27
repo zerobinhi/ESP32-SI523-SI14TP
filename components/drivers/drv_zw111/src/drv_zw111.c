@@ -71,7 +71,9 @@ static const uint8_t k_frame_header[2] = {0xEFU, 0x01U};
 
 #define ZW111_NOTIFY_TOUCH_BIT        (1UL << 0)
 #define ZW111_NOTIFY_SLEEP_TMR_BIT    (1UL << 1)
-#define ZW111_NOTIFY_ALL_BITS         (ZW111_NOTIFY_TOUCH_BIT | ZW111_NOTIFY_SLEEP_TMR_BIT)
+#define ZW111_NOTIFY_STOP_BIT         (1UL << 2)
+#define ZW111_NOTIFY_ALL_BITS         (ZW111_NOTIFY_TOUCH_BIT | ZW111_NOTIFY_SLEEP_TMR_BIT | ZW111_NOTIFY_STOP_BIT)
+#define ZW111_TASK_STOP_WAIT_MS       300U
 
 typedef enum
 {
@@ -114,8 +116,12 @@ static SemaphoreHandle_t s_mutex = NULL;
 static QueueHandle_t s_uart_queue = NULL;
 static TaskHandle_t s_uart_task = NULL;
 static TaskHandle_t s_main_task = NULL;
+static SemaphoreHandle_t s_uart_exit_sem = NULL;
+static SemaphoreHandle_t s_main_exit_sem = NULL;
 static esp_timer_handle_t s_verify_sleep_timer = NULL;
 static bool s_isr_attached = false;
+static volatile bool s_deiniting = false;
+static volatile bool s_uart_exiting = false;
 
 static drv_zw111_event_cb_t s_event_cb = NULL;
 static void *s_event_ctx = NULL;
@@ -495,12 +501,25 @@ static void power_off_hw_locked(void)
         }
     }
     deinit_uart();
+    /* Place UART TX/RX into Hi-Z input with pulls disabled so TX never back-powers the unpowered sensor */
+    const gpio_config_t hiz_cfg = {
+        .pin_bit_mask = (1ULL << (uint32_t)LOCK_ZW111_UART_TX_PIN) | (1ULL << (uint32_t)LOCK_ZW111_UART_RX_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    (void)gpio_config(&hiz_cfg);
+
     s_dev.power = false;
     s_dev.busy = false;
     s_dev.state = ZW111_STATE_INIT;
     s_boot_byte_seen = false;
     (void)bsp_board_gpio_set(LOCK_ZW111_CTL_PIN, false);
-    (void)gpio_intr_enable(LOCK_ZW111_INT_PIN);
+    if (!s_deiniting)
+    {
+        (void)gpio_intr_enable(LOCK_ZW111_INT_PIN);
+    }
     ESP_LOGI(TAG, "Fingerprint module powered off");
 }
 
@@ -553,10 +572,27 @@ static void schedule_verify_sleep_locked(void)
 
 static esp_err_t power_on_locked(void)
 {
+    if (s_deiniting)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (s_dev.power)
     {
         return ESP_OK;
     }
+
+    /* Wait briefly if an exiting UART reader task is still unwinding vTaskDelete(NULL) */
+    if (s_uart_exiting && s_uart_exit_sem != NULL)
+    {
+        zw111_unlock();
+        (void)xSemaphoreTake(s_uart_exit_sem, pdMS_TO_TICKS(ZW111_TASK_STOP_WAIT_MS));
+        zw111_lock();
+        if (s_deiniting || s_dev.power)
+        {
+            return s_deiniting ? ESP_ERR_INVALID_STATE : ESP_OK;
+        }
+    }
+
     s_boot_byte_seen = false;
     s_power_on_us = esp_timer_get_time();
     s_dev.busy = false;
@@ -573,6 +609,11 @@ static esp_err_t power_on_locked(void)
 
     if (s_uart_task == NULL)
     {
+        if (s_uart_exit_sem != NULL)
+        {
+            (void)xSemaphoreTake(s_uart_exit_sem, 0);
+        }
+        s_uart_exiting = false;
         if (xTaskCreate(uart_task, "drv_zw111_uart", LOCK_TASK_STACK_ZW111_UART,
                         NULL, LOCK_TASK_PRIO_ZW111_UART, &s_uart_task) != pdPASS)
         {
@@ -960,6 +1001,21 @@ static void on_boot_ready_locked(zw111_pending_evt_t *out)
     request_sleep_locked();
 }
 
+static bool retry_baud_inside_task_locked(zw111_state_t preserved_state)
+{
+    power_off_hw_locked();
+    zw111_unlock();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    zw111_lock();
+
+    if (s_deiniting || s_dev.power)
+    {
+        return false;
+    }
+    s_dev.state = preserved_state;
+    return (power_on_locked() == ESP_OK);
+}
+
 static void uart_task(void *arg)
 {
     (void)arg;
@@ -968,27 +1024,43 @@ static void uart_task(void *arg)
     size_t rx_len = 0;
     uint8_t invalid_cnt = 0;
 
-    while (1)
+    while (!s_deiniting)
     {
+        zw111_lock();
+        bool boot_seen = s_boot_byte_seen;
+        bool baud_locked = s_baud_locked;
+        zw111_state_t cur_state = s_dev.state;
+        int64_t power_on_us = s_power_on_us;
+        QueueHandle_t uq = s_uart_queue;
+        zw111_unlock();
+
+        if (uq == NULL)
+        {
+            break;
+        }
+
         TickType_t wait_ticks = pdMS_TO_TICKS(ZW111_UART_IDLE_TIMEOUT_MS);
-        if (!s_boot_byte_seen)
+        if (!boot_seen)
         {
             wait_ticks = pdMS_TO_TICKS(ZW111_BOOT_WAIT_MS);
         }
-        else if (!s_baud_locked && s_dev.state == ZW111_STATE_READ_INDEX)
+        else if (!baud_locked && cur_state == ZW111_STATE_READ_INDEX)
         {
             wait_ticks = pdMS_TO_TICKS(ZW111_READ_INDEX_TIMEOUT_MS);
         }
 
-        if (s_uart_queue == NULL || xQueueReceive(s_uart_queue, &event, wait_ticks) != pdTRUE)
+        if (xQueueReceive(uq, &event, wait_ticks) != pdTRUE)
         {
-            if (!s_boot_byte_seen && s_uart_queue != NULL &&
-                (esp_timer_get_time() - s_power_on_us) >= ZW111_BOOT_FALLBACK_US)
+            if (s_deiniting)
+            {
+                break;
+            }
+            if (!boot_seen && (esp_timer_get_time() - power_on_us) >= ZW111_BOOT_FALLBACK_US)
             {
                 ESP_LOGW(TAG, "0x55 boot byte missed, proceeding via datasheet delay fallback");
                 zw111_pending_evt_t boot_evt = {0};
                 zw111_lock();
-                if (!s_boot_byte_seen)
+                if (!s_boot_byte_seen && s_dev.power)
                 {
                     s_boot_byte_seen = true;
                     on_boot_ready_locked(&boot_evt);
@@ -1002,45 +1074,40 @@ static void uart_task(void *arg)
             }
 
             bool retry_baud = false;
+            bool restarted = false;
             zw111_pending_evt_t abort_evt = {0};
             zw111_lock();
-            if (!s_baud_locked && !s_baud_retry_used && s_baud_rate != ZW111_BAUD_FALLBACK)
+            if (!s_baud_locked && !s_baud_retry_used && s_baud_rate != ZW111_BAUD_FALLBACK && !s_deiniting)
             {
                 s_baud_retry_used = true;
                 s_baud_rate = ZW111_BAUD_FALLBACK;
                 retry_baud = true;
                 ESP_LOGW(TAG, "No valid ZW111 response at %d bps, retrying at %d bps",
                          LOCK_ZW111_BAUD_RATE, ZW111_BAUD_FALLBACK);
+                zw111_state_t prev_state = s_dev.state;
+                restarted = retry_baud_inside_task_locked(prev_state);
             }
-            if (!retry_baud)
+            if (!retry_baud || !restarted)
             {
                 collect_abort_event_locked(&abort_evt);
                 clear_pending_op_locked();
+                power_off_hw_locked();
             }
-            power_off_hw_locked();
-            s_uart_task = NULL;
             zw111_unlock();
 
-            if (retry_baud)
+            if (retry_baud && restarted)
             {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                zw111_lock();
-                if (!s_dev.power && s_dev.state == ZW111_STATE_INIT)
-                {
-                    (void)power_on_locked();
-                }
-                zw111_unlock();
+                rx_len = 0;
+                invalid_cnt = 0;
+                continue;
             }
-            else
+
+            ESP_LOGW(TAG, "UART idle timeout, powering down module");
+            if (abort_evt.valid)
             {
-                ESP_LOGW(TAG, "UART idle timeout, powering down module");
-                if (abort_evt.valid)
-                {
-                    emit_event(&abort_evt.evt);
-                }
+                emit_event(&abort_evt.evt);
             }
-            vTaskDelete(NULL);
-            return;
+            break;
         }
 
         switch (event.type)
@@ -1048,7 +1115,7 @@ static void uart_task(void *arg)
         case UART_DATA:
         {
             size_t to_read = event.size;
-            while (to_read > 0U)
+            while (to_read > 0U && !s_deiniting)
             {
                 size_t space = sizeof(rx_buf) - rx_len;
                 if (space == 0U)
@@ -1065,7 +1132,11 @@ static void uart_task(void *arg)
                 rx_len += (size_t)n;
                 to_read -= (size_t)n;
 
-                if (!s_boot_byte_seen)
+                zw111_lock();
+                bool need_boot = !s_boot_byte_seen;
+                zw111_unlock();
+
+                if (need_boot)
                 {
                     size_t idx = 0;
                     while (idx < rx_len && rx_buf[idx] != ZW111_BOOT_READY_BYTE)
@@ -1074,8 +1145,6 @@ static void uart_task(void *arg)
                     }
                     if (idx < rx_len)
                     {
-                        s_boot_byte_seen = true;
-                        s_baud_locked = true;
                         size_t rem = rx_len - (idx + 1U);
                         if (rem > 0U)
                         {
@@ -1084,6 +1153,8 @@ static void uart_task(void *arg)
                         rx_len = rem;
                         zw111_pending_evt_t boot_evt = {0};
                         zw111_lock();
+                        s_boot_byte_seen = true;
+                        s_baud_locked = true;
                         on_boot_ready_locked(&boot_evt);
                         zw111_unlock();
                         if (boot_evt.valid)
@@ -1099,7 +1170,8 @@ static void uart_task(void *arg)
                 }
 
                 bool exit_task = false;
-                while (rx_len >= 9U)
+                bool baud_restarted = false;
+                while (rx_len >= 9U && !s_deiniting)
                 {
                     size_t sync = 0;
                     while ((sync + 1U) < rx_len &&
@@ -1138,30 +1210,29 @@ static void uart_task(void *arg)
                         invalid_cnt++;
                         if (invalid_cnt >= 3U)
                         {
-                            if (!s_baud_locked && !s_baud_retry_used && s_baud_rate != ZW111_BAUD_FALLBACK)
+                            if (!s_baud_locked && !s_baud_retry_used && s_baud_rate != ZW111_BAUD_FALLBACK && !s_deiniting)
                             {
                                 s_baud_retry_used = true;
                                 s_baud_rate = ZW111_BAUD_FALLBACK;
                                 ESP_LOGW(TAG, "Frame check failed at %d bps, switching boot retry to %d bps",
                                          LOCK_ZW111_BAUD_RATE, ZW111_BAUD_FALLBACK);
-                                power_off_hw_locked();
-                                s_uart_task = NULL;
-                                zw111_unlock();
-                                vTaskDelay(pdMS_TO_TICKS(100));
-                                zw111_lock();
-                                if (!s_dev.power && s_dev.state == ZW111_STATE_INIT)
+                                zw111_state_t prev_state = s_dev.state;
+                                baud_restarted = retry_baud_inside_task_locked(prev_state);
+                                if (!baud_restarted)
                                 {
-                                    (void)power_on_locked();
+                                    collect_abort_event_locked(&pkt_evt);
+                                    clear_pending_op_locked();
+                                    power_off_hw_locked();
+                                    exit_task = true;
                                 }
-                                zw111_unlock();
-                                vTaskDelete(NULL);
-                                return;
                             }
-                            collect_abort_event_locked(&pkt_evt);
-                            clear_pending_op_locked();
-                            power_off_hw_locked();
-                            s_uart_task = NULL;
-                            exit_task = true;
+                            else
+                            {
+                                collect_abort_event_locked(&pkt_evt);
+                                clear_pending_op_locked();
+                                power_off_hw_locked();
+                                exit_task = true;
+                            }
                         }
                         else
                         {
@@ -1179,13 +1250,31 @@ static void uart_task(void *arg)
                     {
                         emit_event(&pkt_evt.evt);
                     }
+                    if (baud_restarted)
+                    {
+                        rx_len = 0;
+                        invalid_cnt = 0;
+                        break;
+                    }
                     if (exit_task)
                     {
-                        vTaskDelete(NULL);
-                        return;
+                        break;
                     }
                     memmove(rx_buf, &rx_buf[frame_len], rx_len - frame_len);
                     rx_len -= frame_len;
+                }
+                if (exit_task)
+                {
+                    zw111_lock();
+                    s_uart_exiting = true;
+                    s_uart_task = NULL;
+                    zw111_unlock();
+                    if (s_uart_exit_sem != NULL)
+                    {
+                        xSemaphoreGive(s_uart_exit_sem);
+                    }
+                    vTaskDelete(NULL);
+                    return;
                 }
             }
             break;
@@ -1195,7 +1284,10 @@ static void uart_task(void *arg)
         case UART_BUFFER_FULL:
             ESP_LOGW(TAG, "UART buffer overflow (%d), resetting stream", (int)event.type);
             (void)uart_flush_input(LOCK_ZW111_UART_PORT);
-            xQueueReset(s_uart_queue);
+            if (s_uart_queue != NULL)
+            {
+                xQueueReset(s_uart_queue);
+            }
             rx_len = 0;
             break;
 
@@ -1203,6 +1295,16 @@ static void uart_task(void *arg)
             break;
         }
     }
+
+    zw111_lock();
+    s_uart_exiting = true;
+    s_uart_task = NULL;
+    zw111_unlock();
+    if (s_uart_exit_sem != NULL)
+    {
+        xSemaphoreGive(s_uart_exit_sem);
+    }
+    vTaskDelete(NULL);
 }
 
 static void IRAM_ATTR zw111_isr_handler(void *arg)
@@ -1221,11 +1323,15 @@ static void fingerprint_task(void *arg)
     (void)arg;
     uint32_t bits = 0;
 
-    while (1)
+    while (!s_deiniting)
     {
         if (xTaskNotifyWait(0U, ZW111_NOTIFY_ALL_BITS, &bits, portMAX_DELAY) != pdTRUE)
         {
             continue;
+        }
+        if (s_deiniting || (bits & ZW111_NOTIFY_STOP_BIT) != 0U)
+        {
+            break;
         }
 
         if ((bits & ZW111_NOTIFY_SLEEP_TMR_BIT) != 0U)
@@ -1273,6 +1379,13 @@ static void fingerprint_task(void *arg)
             }
         }
     }
+
+    s_main_task = NULL;
+    if (s_main_exit_sem != NULL)
+    {
+        xSemaphoreGive(s_main_exit_sem);
+    }
+    vTaskDelete(NULL);
 }
 
 static bool wait_not_busy_locked(uint32_t timeout_ms)
@@ -1341,8 +1454,18 @@ esp_err_t drv_zw111_init(drv_zw111_event_cb_t cb, void *user_ctx)
     s_event_ctx = user_ctx;
 
     esp_err_t ret = ESP_OK;
+    s_deiniting = false;
+    s_uart_exiting = false;
     s_mutex = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Mutex alloc failed");
+
+    s_uart_exit_sem = xSemaphoreCreateBinary();
+    s_main_exit_sem = xSemaphoreCreateBinary();
+    if (s_uart_exit_sem == NULL || s_main_exit_sem == NULL)
+    {
+        ret = ESP_ERR_NO_MEM;
+        goto cleanup;
+    }
 
     const esp_timer_create_args_t timer_args = {
         .callback = verify_sleep_timer_cb,
@@ -1396,6 +1519,7 @@ cleanup:
 
 esp_err_t drv_zw111_deinit(void)
 {
+    s_deiniting = true;
     if (s_isr_attached)
     {
         (void)gpio_intr_disable(LOCK_ZW111_INT_PIN);
@@ -1408,22 +1532,58 @@ esp_err_t drv_zw111_deinit(void)
         (void)esp_timer_delete(s_verify_sleep_timer);
         s_verify_sleep_timer = NULL;
     }
+
     if (s_main_task != NULL)
     {
-        vTaskDelete(s_main_task);
-        s_main_task = NULL;
+        (void)xTaskNotify(s_main_task, ZW111_NOTIFY_STOP_BIT, eSetBits);
+        if (s_main_exit_sem != NULL &&
+            xSemaphoreTake(s_main_exit_sem, pdMS_TO_TICKS(ZW111_TASK_STOP_WAIT_MS)) != pdTRUE &&
+            s_main_task != NULL)
+        {
+            vTaskDelete(s_main_task);
+            s_main_task = NULL;
+        }
     }
+
     if (s_uart_task != NULL)
     {
-        vTaskDelete(s_uart_task);
-        s_uart_task = NULL;
+        (void)xTaskAbortDelay(s_uart_task);
+        if (s_uart_exit_sem != NULL &&
+            xSemaphoreTake(s_uart_exit_sem, pdMS_TO_TICKS(ZW111_TASK_STOP_WAIT_MS)) != pdTRUE &&
+            s_uart_task != NULL)
+        {
+            vTaskDelete(s_uart_task);
+            s_uart_task = NULL;
+        }
     }
-    deinit_uart();
-    (void)bsp_board_gpio_set(LOCK_ZW111_CTL_PIN, false);
+
     if (s_mutex != NULL)
     {
-        vSemaphoreDelete(s_mutex);
+        zw111_lock();
+        power_off_hw_locked();
+        zw111_unlock();
+    }
+    else
+    {
+        deinit_uart();
+        (void)bsp_board_gpio_set(LOCK_ZW111_CTL_PIN, false);
+    }
+
+    if (s_mutex != NULL)
+    {
+        SemaphoreHandle_t mtx = s_mutex;
         s_mutex = NULL;
+        vSemaphoreDelete(mtx);
+    }
+    if (s_uart_exit_sem != NULL)
+    {
+        vSemaphoreDelete(s_uart_exit_sem);
+        s_uart_exit_sem = NULL;
+    }
+    if (s_main_exit_sem != NULL)
+    {
+        vSemaphoreDelete(s_main_exit_sem);
+        s_main_exit_sem = NULL;
     }
     s_event_cb = NULL;
     s_event_ctx = NULL;
@@ -1436,6 +1596,15 @@ bool drv_zw111_is_active(void)
     bool active = s_dev.power;
     zw111_unlock();
     return active;
+}
+
+bool drv_zw111_is_enrolling(void)
+{
+    zw111_lock();
+    bool enrolling = (s_pending_op == ZW111_OP_ENROLL) ||
+                     (s_dev.power && s_dev.state == ZW111_STATE_ENROLL);
+    zw111_unlock();
+    return enrolling;
 }
 
 uint8_t drv_zw111_get_finger_count(void)

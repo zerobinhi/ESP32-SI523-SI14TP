@@ -31,6 +31,8 @@ static const char *TAG = "app_ui";
 #define APP_UI_FADE_OUT_MS         220U
 #define APP_UI_FADE_IN_MS          180U
 #define APP_UI_SLEEP_ACK_WAIT_MS   1000U
+#define APP_UI_DEINIT_WAIT_MS      500U
+#define APP_UI_STATUS_BAR_PAGES    2U
 
 typedef enum
 {
@@ -63,13 +65,13 @@ typedef enum
     EVT_FP_VERIFYING,
     EVT_FP_TIMEOUT,
     EVT_UNLOCK_RESULT,
-    EVT_AUTH_LOCKED,
     EVT_ENROLL,
     EVT_MANAGE,
     EVT_LOW_BAT,
     EVT_SLEEP_ENTER,
     EVT_WAKE_UP,
     EVT_REFRESH_BAR,
+    EVT_DEINIT,
 } ui_evt_type_t;
 
 typedef struct
@@ -87,10 +89,6 @@ typedef struct
             bool success;
             int16_t detail_id;
         } unlock;
-        struct
-        {
-            uint32_t remain_sec;
-        } lockout;
         struct
         {
             app_ui_enroll_kind_t kind;
@@ -130,7 +128,9 @@ typedef struct
 static QueueHandle_t s_ui_queue = NULL;
 static SemaphoreHandle_t s_state_mutex = NULL;
 static SemaphoreHandle_t s_sleep_ack_sem = NULL;
+static SemaphoreHandle_t s_ui_exit_sem = NULL;
 static TaskHandle_t s_ui_task = NULL;
+static volatile bool s_ui_running = false;
 
 static int s_bat_mv = 0;
 static uint8_t s_bat_level = 3;
@@ -169,7 +169,7 @@ static void state_unlock(void)
 
 static void post_event(const ui_event_t *evt)
 {
-    if (s_ui_queue == NULL || evt == NULL)
+    if (!s_ui_running || s_ui_queue == NULL || evt == NULL)
     {
         return;
     }
@@ -258,10 +258,10 @@ static void draw_status_bar(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], uint
     }
 
     bool unlocked = (s_ui.scene == SCENE_RESULT && s_ui.icon == ICON_CHECK_OK && s_ui.unlock_countdown);
-    draw_mini_lock_icon(canvas, 44, 2, unlocked);
+    draw_mini_lock_icon(canvas, 36, 2, unlocked);
     if (s_ui.status_tag[0] != '\0')
     {
-        drv_oled_canvas_show_string(canvas, 56, 1, s_ui.status_tag, 12, 1);
+        drv_oled_canvas_show_string(canvas, 47, 1, s_ui.status_tag, 12, 1);
     }
 
     if (bat_mv > 0)
@@ -277,7 +277,7 @@ static void draw_status_bar(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], uint
             dv = 99;
         }
         snprintf(v_buf, sizeof(v_buf), "%u.%uV", (unsigned)(dv / 10), (unsigned)(dv % 10));
-        drv_oled_canvas_show_string(canvas, 84, 1, v_buf, 12, 1);
+        drv_oled_canvas_show_string(canvas, 83, 1, v_buf, 12, 1);
     }
 
     bool show_bat = !(bat_level == 0 && ((frame / 10) & 1U));
@@ -403,7 +403,7 @@ static int8_t shake_offset_for_frame(uint32_t step)
 
 static void render_boot_scene(uint8_t canvas[DRV_OLED_PAGES][DRV_OLED_WIDTH], int64_t elapsed_ms)
 {
-    int32_t pct = (int32_t)(elapsed_ms * 100 / 1300);
+    int32_t pct = (int32_t)(elapsed_ms * 100 / APP_UI_BOOT_DURATION_MS);
     if (pct < 0)
     {
         pct = 0;
@@ -629,7 +629,7 @@ static void compose_slide_frame(uint8_t dst[DRV_OLED_PAGES][DRV_OLED_WIDTH],
     uint8_t pct = (step < total_steps && step < sizeof(ease_pct)) ? ease_pct[step] : 100U;
     uint16_t shift = (uint16_t)(DRV_OLED_WIDTH * pct / 100U);
 
-    for (uint8_t p = 2; p < DRV_OLED_PAGES; p++)
+    for (uint8_t p = APP_UI_STATUS_BAR_PAGES; p < DRV_OLED_PAGES; p++)
     {
         memset(dst[p], 0x00, DRV_OLED_WIDTH);
         for (uint16_t x = 0; x < DRV_OLED_WIDTH; x++)
@@ -819,22 +819,6 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
         start_transition(s_ui.scene, &next, 1, t_ms, frame);
         break;
     }
-
-    case EVT_AUTH_LOCKED:
-        next = (ui_state_t){
-            .scene = SCENE_RESULT,
-            .icon = ICON_CROSS_FAIL,
-            .line1 = "验证失败",
-            .line2 = "请重试",
-            .shake_on_enter = true,
-            .enter_ms = t_ms,
-            .duration_ms = 2200,
-        };
-        strncpy(next.status_tag, "LCK", sizeof(next.status_tag) - 1);
-        snprintf(next.badge, sizeof(next.badge), "WAIT %lus",
-                 (unsigned long)evt->data.lockout.remain_sec);
-        start_transition(s_ui.scene, &next, 1, t_ms, frame);
-        break;
 
     case EVT_ENROLL:
     {
@@ -1075,7 +1059,7 @@ static void ui_task(void *arg)
     render_scene_frame(s_canvas, now_ms(), frame);
     (void)drv_oled_present_buffer(s_canvas, true);
 
-    while (1)
+    while (s_ui_running)
     {
         TickType_t wait_ticks = (s_ui.scene == SCENE_SLEEPING)
                                     ? portMAX_DELAY
@@ -1086,13 +1070,26 @@ static void ui_task(void *arg)
         ui_event_t evt;
         if (xQueueReceive(s_ui_queue, &evt, wait_ticks) == pdTRUE)
         {
-            handle_ui_event(&evt, now_ms(), frame);
-            while (xQueueReceive(s_ui_queue, &evt, 0) == pdTRUE)
+            if (evt.type == EVT_DEINIT || !s_ui_running)
             {
+                break;
+            }
+            handle_ui_event(&evt, now_ms(), frame);
+            while (s_ui_running && xQueueReceive(s_ui_queue, &evt, 0) == pdTRUE)
+            {
+                if (evt.type == EVT_DEINIT)
+                {
+                    s_ui_running = false;
+                    break;
+                }
                 handle_ui_event(&evt, now_ms(), frame);
             }
         }
 
+        if (!s_ui_running)
+        {
+            break;
+        }
         if (s_ui.scene == SCENE_SLEEPING)
         {
             continue;
@@ -1109,7 +1106,7 @@ static void ui_task(void *arg)
         if (s_transition_active)
         {
             render_scene_frame(s_next_canvas, t_ms, frame);
-            memcpy(s_canvas, s_next_canvas, DRV_OLED_WIDTH * 2U);
+            memcpy(s_canvas, s_next_canvas, DRV_OLED_WIDTH * APP_UI_STATUS_BAR_PAGES);
             compose_slide_frame(s_canvas, s_prev_canvas, s_next_canvas,
                                 s_transition_step, APP_UI_TRANSITION_STEPS, s_transition_dir);
             s_transition_step++;
@@ -1127,6 +1124,13 @@ static void ui_task(void *arg)
         (void)drv_oled_present_buffer(s_canvas, false);
         frame++;
     }
+
+    s_ui_task = NULL;
+    if (s_ui_exit_sem != NULL)
+    {
+        xSemaphoreGive(s_ui_exit_sem);
+    }
+    vTaskDelete(NULL);
 }
 
 esp_err_t app_ui_init(void)
@@ -1151,10 +1155,17 @@ esp_err_t app_ui_init(void)
     {
         goto cleanup;
     }
+    s_ui_exit_sem = xSemaphoreCreateBinary();
+    if (s_ui_exit_sem == NULL)
+    {
+        goto cleanup;
+    }
 
+    s_ui_running = true;
     if (xTaskCreate(ui_task, "app_ui", LOCK_TASK_STACK_UI, NULL, LOCK_TASK_PRIO_UI, &s_ui_task) != pdPASS)
     {
         ESP_LOGE(TAG, "Failed to create app_ui task");
+        s_ui_running = false;
         s_ui_task = NULL;
         goto cleanup;
     }
@@ -1169,10 +1180,30 @@ cleanup:
 
 esp_err_t app_ui_deinit(void)
 {
+    s_ui_running = false;
     if (s_ui_task != NULL)
     {
-        vTaskDelete(s_ui_task);
-        s_ui_task = NULL;
+        if (s_ui_queue != NULL)
+        {
+            ui_event_t evt = {.type = EVT_DEINIT};
+            if (xQueueSendToFront(s_ui_queue, &evt, pdMS_TO_TICKS(50)) != pdTRUE)
+            {
+                (void)xQueueOverwrite(s_ui_queue, &evt);
+            }
+        }
+        (void)xTaskAbortDelay(s_ui_task);
+        if (s_ui_exit_sem != NULL &&
+            xSemaphoreTake(s_ui_exit_sem, pdMS_TO_TICKS(APP_UI_DEINIT_WAIT_MS)) != pdTRUE &&
+            s_ui_task != NULL)
+        {
+            vTaskDelete(s_ui_task);
+            s_ui_task = NULL;
+        }
+    }
+    if (s_ui_exit_sem != NULL)
+    {
+        vSemaphoreDelete(s_ui_exit_sem);
+        s_ui_exit_sem = NULL;
     }
     if (s_sleep_ack_sem != NULL)
     {
@@ -1186,8 +1217,9 @@ esp_err_t app_ui_deinit(void)
     }
     if (s_state_mutex != NULL)
     {
-        vSemaphoreDelete(s_state_mutex);
+        SemaphoreHandle_t mtx = s_state_mutex;
         s_state_mutex = NULL;
+        vSemaphoreDelete(mtx);
     }
     return ESP_OK;
 }
@@ -1265,15 +1297,6 @@ void app_ui_show_unlock_result(app_ui_auth_src_t src, bool success, int16_t deta
             .success = success,
             .detail_id = detail_id,
         },
-    };
-    post_event(&evt);
-}
-
-void app_ui_show_auth_locked(uint32_t remain_sec)
-{
-    ui_event_t evt = {
-        .type = EVT_AUTH_LOCKED,
-        .data.lockout.remain_sec = remain_sec,
     };
     post_event(&evt);
 }

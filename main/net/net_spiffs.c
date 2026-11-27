@@ -19,7 +19,7 @@ esp_err_t net_spiffs_init(void)
         .base_path = LOCK_SPIFFS_BASE_PATH,
         .partition_label = NULL,
         .max_files = LOCK_SPIFFS_MAX_FILES,
-        .format_if_mount_failed = true,
+        .format_if_mount_failed = false,
     };
 
     esp_err_t ret = esp_vfs_spiffs_register(&conf);
@@ -35,7 +35,7 @@ esp_err_t net_spiffs_init(void)
         ESP_LOGE(TAG, "Portal asset missing: %s", LOCK_SPIFFS_INDEX_PATH);
         return ESP_ERR_NOT_FOUND;
     }
-    if (st.st_size <= 0 || (size_t)st.st_size >= LOCK_INDEX_HTML_MAX_SIZE)
+    if (st.st_size <= 0 || (size_t)st.st_size > LOCK_INDEX_HTML_MAX_SIZE)
     {
         ESP_LOGE(TAG, "Portal index.html size invalid (%ld bytes)", (long)st.st_size);
         return ESP_ERR_INVALID_SIZE;

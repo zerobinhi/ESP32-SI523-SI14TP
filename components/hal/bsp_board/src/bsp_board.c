@@ -118,6 +118,10 @@ esp_err_t bsp_board_gpio_config_output(gpio_num_t pin, bool active_low, bool ini
     ESP_RETURN_ON_FALSE(GPIO_IS_VALID_OUTPUT_GPIO(pin) && (uint32_t)pin < 64U,
                         ESP_ERR_INVALID_ARG, TAG, "Invalid output GPIO %d", (int)pin);
 
+    ensure_bsp_mutex();
+    ESP_RETURN_ON_FALSE(s_bsp_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Failed to allocate BSP mutex");
+    xSemaphoreTake(s_bsp_mutex, portMAX_DELAY);
+
     uint64_t bit = 1ULL << (uint32_t)pin;
     uint32_t phys_level = (initial_active != active_low) ? 1U : 0U;
 
@@ -135,18 +139,25 @@ esp_err_t bsp_board_gpio_config_output(gpio_num_t pin, bool active_low, bool ini
 
     /* Release any prior sleep hold and preload physical output latch BEFORE enabling output driver */
     (void)gpio_hold_dis(pin);
-    ESP_RETURN_ON_ERROR(gpio_set_level(pin, phys_level),
-                        TAG, "Output GPIO %d pre-set failed", (int)pin);
+    esp_err_t ret = gpio_set_level(pin, phys_level);
+    if (ret == ESP_OK)
+    {
+        gpio_config_t cfg = {
+            .pin_bit_mask = bit,
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ret = gpio_config(&cfg);
+    }
 
-    gpio_config_t cfg = {
-        .pin_bit_mask = bit,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "Output GPIO %d config failed", (int)pin);
-    return ESP_OK;
+    xSemaphoreGive(s_bsp_mutex);
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Output GPIO %d config failed: %s", (int)pin, esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 esp_err_t bsp_board_gpio_config_input(gpio_num_t pin, bool pull_up, bool pull_down, gpio_int_type_t intr_type)
@@ -154,15 +165,30 @@ esp_err_t bsp_board_gpio_config_input(gpio_num_t pin, bool pull_up, bool pull_do
     ESP_RETURN_ON_FALSE(GPIO_IS_VALID_GPIO(pin) && (uint32_t)pin < 64U,
                         ESP_ERR_INVALID_ARG, TAG, "Invalid input GPIO %d", (int)pin);
 
+    ensure_bsp_mutex();
+    ESP_RETURN_ON_FALSE(s_bsp_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Failed to allocate BSP mutex");
+    xSemaphoreTake(s_bsp_mutex, portMAX_DELAY);
+
+    uint64_t bit = 1ULL << (uint32_t)pin;
+    portENTER_CRITICAL(&s_gpio_lock);
+    s_output_pins_mask &= ~bit;
+    s_active_low_mask &= ~bit;
+    portEXIT_CRITICAL(&s_gpio_lock);
+
     gpio_config_t cfg = {
-        .pin_bit_mask = (1ULL << (uint32_t)pin),
+        .pin_bit_mask = bit,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = pull_up ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
         .pull_down_en = pull_down ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
         .intr_type = intr_type,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "Input GPIO %d config failed", (int)pin);
-    return ESP_OK;
+    esp_err_t ret = gpio_config(&cfg);
+    xSemaphoreGive(s_bsp_mutex);
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Input GPIO %d config failed: %s", (int)pin, esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 esp_err_t bsp_board_gpio_set(gpio_num_t pin, bool level)
@@ -187,6 +213,9 @@ esp_err_t bsp_board_gpio_set(gpio_num_t pin, bool level)
 
 void bsp_board_gpio_sleep_hold_all(bool hold)
 {
+    ensure_bsp_mutex();
+    bool locked = (s_bsp_mutex != NULL && xSemaphoreTake(s_bsp_mutex, portMAX_DELAY) == pdTRUE);
+
     portENTER_CRITICAL(&s_gpio_lock);
     uint64_t mask = s_output_pins_mask;
     portEXIT_CRITICAL(&s_gpio_lock);
@@ -203,5 +232,10 @@ void bsp_board_gpio_sleep_hold_all(bool hold)
             ESP_LOGD(TAG, "gpio_hold_%s(%lu) failed: %s",
                      hold ? "en" : "dis", (unsigned long)pin, esp_err_to_name(err));
         }
+    }
+
+    if (locked)
+    {
+        xSemaphoreGive(s_bsp_mutex);
     }
 }

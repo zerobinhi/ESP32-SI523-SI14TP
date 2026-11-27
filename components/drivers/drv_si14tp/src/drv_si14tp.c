@@ -11,6 +11,7 @@
 #include <esp_check.h>
 #include <esp_log.h>
 #include <esp_rom_sys.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -52,11 +53,14 @@ static const char *TAG = "drv_si14tp";
 #define SI14_TOUCH_ACTIVE_BITS       0x03U
 #define SI14_KEY_CHAN_COUNT          14U
 #define SI14_KEY_MAP_COUNT           15U
+#define SI14_TASK_STOP_WAIT_MS       500U
 
 static SemaphoreHandle_t s_irq_sem = NULL;
+static SemaphoreHandle_t s_done_sem = NULL;
 static i2c_master_dev_handle_t s_i2c_dev = NULL;
 static TaskHandle_t s_scan_task = NULL;
 static bool s_isr_attached = false;
+static volatile bool s_running = false;
 
 static drv_si14tp_key_cb_t s_key_cb = NULL;
 static void *s_key_ctx = NULL;
@@ -211,27 +215,39 @@ static int scan_active_channel(void)
 static void si14tp_task(void *arg)
 {
     (void)arg;
+    int last_key_idx = 0;
+    int64_t last_key_us = 0;
     esp_err_t err = gpio_intr_enable(LOCK_SI14TP_INT_PIN);
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "Enable INT pin failed (%s)", esp_err_to_name(err));
     }
 
-    while (1)
+    while (s_running)
     {
         if (xSemaphoreTake(s_irq_sem, portMAX_DELAY) != pdTRUE)
         {
             continue;
         }
+        if (!s_running || s_i2c_dev == NULL)
+        {
+            break;
+        }
 
         int key_idx = scan_active_channel();
-        /* Datasheet 10.7: INT pulse lasts ~8ms; flush trailing glitch inside sampling window */
-        xSemaphoreTake(s_irq_sem, 0);
-
         if (key_idx <= 0 || key_idx >= (int)SI14_KEY_MAP_COUNT)
         {
             continue;
         }
+
+        int64_t now_us = esp_timer_get_time();
+        /* Debounce duplicate INT edge bounces on the exact same channel inside 35ms without dropping other rapid keys */
+        if (key_idx == last_key_idx && (now_us - last_key_us) < 35000LL)
+        {
+            continue;
+        }
+        last_key_idx = key_idx;
+        last_key_us = now_us;
 
         char ch = k_chan_key_map[key_idx];
         if (ch == 0)
@@ -239,12 +255,19 @@ static void si14tp_task(void *arg)
             continue;
         }
 
-        ESP_LOGD(TAG, "Touch key scanned: %c (ch=%d)", ch, key_idx);
+        ESP_LOGD(TAG, "Touch key scanned (ch=%d)", key_idx);
         if (s_key_cb != NULL)
         {
             s_key_cb(ch, s_key_ctx);
         }
     }
+
+    s_scan_task = NULL;
+    if (s_done_sem != NULL)
+    {
+        xSemaphoreGive(s_done_sem);
+    }
+    vTaskDelete(NULL);
 }
 
 esp_err_t drv_si14tp_init(drv_si14tp_key_cb_t cb, void *user_ctx)
@@ -256,10 +279,16 @@ esp_err_t drv_si14tp_init(drv_si14tp_key_cb_t cb, void *user_ctx)
 
     s_key_cb = cb;
     s_key_ctx = user_ctx;
+    s_running = false;
 
     esp_err_t ret = ESP_OK;
     s_irq_sem = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(s_irq_sem != NULL, ESP_ERR_NO_MEM, TAG, "IRQ semaphore alloc failed");
+    s_done_sem = xSemaphoreCreateBinary();
+    if (s_irq_sem == NULL || s_done_sem == NULL)
+    {
+        ret = ESP_ERR_NO_MEM;
+        goto cleanup;
+    }
 
     i2c_master_bus_handle_t bus = NULL;
     ESP_GOTO_ON_ERROR(bsp_board_i2c_bus_get(&bus), cleanup, TAG, "I2C bus get failed");
@@ -294,10 +323,12 @@ esp_err_t drv_si14tp_init(drv_si14tp_key_cb_t cb, void *user_ctx)
     }
     ESP_GOTO_ON_ERROR(configure_chip_registers(), cleanup, TAG, "Si14TP register config failed");
 
+    s_running = true;
     if (xTaskCreate(si14tp_task, "drv_si14tp", LOCK_TASK_STACK_SI14TP,
                     NULL, LOCK_TASK_PRIO_SI14TP, &s_scan_task) != pdPASS)
     {
         ESP_LOGE(TAG, "Failed to create drv_si14tp task");
+        s_running = false;
         ret = ESP_ERR_NO_MEM;
         goto cleanup;
     }
@@ -312,21 +343,36 @@ cleanup:
 
 esp_err_t drv_si14tp_deinit(void)
 {
-    if (s_scan_task != NULL)
-    {
-        vTaskDelete(s_scan_task);
-        s_scan_task = NULL;
-    }
+    s_running = false;
     if (s_isr_attached)
     {
         (void)gpio_intr_disable(LOCK_SI14TP_INT_PIN);
         (void)gpio_isr_handler_remove(LOCK_SI14TP_INT_PIN);
         s_isr_attached = false;
     }
+    if (s_scan_task != NULL)
+    {
+        if (s_irq_sem != NULL)
+        {
+            xSemaphoreGive(s_irq_sem);
+        }
+        if (s_done_sem != NULL &&
+            xSemaphoreTake(s_done_sem, pdMS_TO_TICKS(SI14_TASK_STOP_WAIT_MS)) != pdTRUE &&
+            s_scan_task != NULL)
+        {
+            vTaskDelete(s_scan_task);
+            s_scan_task = NULL;
+        }
+    }
     if (s_i2c_dev != NULL)
     {
         (void)i2c_master_bus_rm_device(s_i2c_dev);
         s_i2c_dev = NULL;
+    }
+    if (s_done_sem != NULL)
+    {
+        vSemaphoreDelete(s_done_sem);
+        s_done_sem = NULL;
     }
     if (s_irq_sem != NULL)
     {

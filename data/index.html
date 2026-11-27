@@ -37,10 +37,10 @@
 					<span class="value" id="home-wifi-ssid">-</span>
 				</div>
 				<div class="status-item">
-					<label>当前密码</label>
+					<label>门锁密码</label>
 					<span class="value value-with-toggle">
-						<span id="home-current-password">-</span>
-						<button type="button" class="icon-toggle-btn" id="toggle-home-pwd">显示</button>
+						<span id="home-current-password">••••••</span>
+						<button type="button" class="icon-toggle-btn" id="toggle-home-pwd" title="显示/隐藏门锁密码">显示</button>
 					</span>
 				</div>
 				<div class="status-item">
@@ -148,7 +148,7 @@
 				<div class="status-item form-item">
 					<label for="wifi-name">WiFi名称</label>
 					<div class="input-container">
-						<input type="text" id="wifi-name" placeholder="1-31位字母/数字/下划线/短横线" maxlength="31" autocomplete="off">
+						<input type="text" id="wifi-name" placeholder="1-31字节WiFi名称（支持中文/空格）" maxlength="31" autocomplete="off">
 						<div class="validation-message" id="wifi-name-message"></div>
 					</div>
 				</div>
@@ -156,7 +156,7 @@
 					<label for="wifi-password">WiFi密码</label>
 					<div class="input-container">
 						<div class="input-wrap">
-							<input type="password" id="wifi-password" placeholder="8-63位字母/数字/下划线/短横线" maxlength="63" autocomplete="new-password">
+							<input type="password" id="wifi-password" placeholder="8-63位可见ASCII字符" maxlength="63" autocomplete="new-password">
 							<button type="button" class="input-toggle" data-target="wifi-password">显示</button>
 						</div>
 						<div class="validation-message" id="wifi-password-message"></div>
@@ -260,8 +260,8 @@
 		let websocket = null;
 		let cardData = [];
 		let fingerprintData = [];
-		let currentPassword = '';
-		let showHomePassword = false;
+		let currentPassword = '-';
+		let isHomePwdVisible = false;
 		let currentWifiSsid = '-';
 		let currentBatteryMv = 0;
 		let currentVersion = '-';
@@ -269,17 +269,33 @@
 		let maxFingers = 100;
 
 		let reconnectTimer = null;
+		let heartbeatTimer = null;
 		let loadingTimer = null;
 		let toastTimer = null;
 
 		// ==================== 工具函数 ====================
 		function sendMessage(message) {
+			if (!websocket || websocket.readyState !== WebSocket.OPEN) {
+				showAlert('设备未连接，请检查网络', '好的');
+				return false;
+			}
+			websocket.send(message);
+			return true;
+		}
+
+		function sendRawWs(payload) {
 			if (websocket && websocket.readyState === WebSocket.OPEN) {
-				websocket.send(message);
+				websocket.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
 				return true;
 			}
-			showAlert('设备未连接，请检查网络', '好的');
 			return false;
+		}
+
+		function getUtf8ByteLength(str) {
+			if (typeof TextEncoder !== 'undefined') {
+				return new TextEncoder().encode(str).length;
+			}
+			return unescape(encodeURIComponent(str)).length;
 		}
 
 		function formatBatteryText(mv) {
@@ -321,17 +337,37 @@
 			websocket.onopen = () => {
 				updateConnectionStatus(true, '已连接');
 				clearTimeout(reconnectTimer);
+				startHeartbeat();
 			};
 			websocket.onclose = () => {
+				stopHeartbeat();
+				hideLoading();
 				updateConnectionStatus(false, '重连中');
 				scheduleReconnect();
 			};
 			websocket.onerror = () => {
 				updateConnectionStatus(false, '未连接');
+				try {
+					websocket.close();
+				} catch (e) {
+					scheduleReconnect();
+				}
 			};
 			websocket.onmessage = (event) => {
 				handleWsMessage(event.data);
 			};
+		}
+
+		function startHeartbeat() {
+			stopHeartbeat();
+			heartbeatTimer = setInterval(() => {
+				sendRawWs({ cmd: 'ping' });
+			}, 20000);
+		}
+
+		function stopHeartbeat() {
+			clearInterval(heartbeatTimer);
+			heartbeatTimer = null;
 		}
 
 		function scheduleReconnect() {
@@ -345,6 +381,8 @@
 			try {
 				const data = JSON.parse(raw);
 				switch (data.type) {
+					case 'pong':
+						break;
 					case 'card_list':
 						hideLoading();
 						updateCardData(data.data);
@@ -359,6 +397,7 @@
 						break;
 					case 'init_data':
 						hideLoading();
+						updateConnectionStatus(true, '已连接');
 						updateInitData(data);
 						break;
 					case 'operation_result':
@@ -390,7 +429,7 @@
 				card_timeout: { success: '操作成功', fail: '等待刷卡超时，已自动取消' },
 				card_limit: { success: '操作成功', fail: `卡片数量已达上限（最多${maxCards}张）` },
 				fingerprint_limit: { success: '操作成功', fail: `指纹数量已达上限（最多${maxFingers}枚）` },
-				auth_locked: { success: '验证已恢复', fail: '本地验证连续失败，已暂时锁定' },
+				enroll_busy: { success: '操作成功', fail: '另一项录入流程正在进行，请先完成或取消' },
 				fingerprint_deleted: { success: '指纹删除成功', fail: '指纹删除失败' },
 				card_deleted: { success: '卡片删除成功', fail: '卡片删除失败' },
 				fingerprint_cleared: { success: '指纹清空成功', fail: '指纹清空失败' },
@@ -427,10 +466,22 @@
 		}
 
 		// ==================== 数据更新 ====================
+		function renderHomePassword() {
+			const pwdEl = document.getElementById('home-current-password');
+			const btnEl = document.getElementById('toggle-home-pwd');
+			if (isHomePwdVisible) {
+				pwdEl.textContent = currentPassword || '-';
+				btnEl.textContent = '隐藏';
+			} else {
+				pwdEl.textContent = (currentPassword && currentPassword !== '-') ? '••••••' : '-';
+				btnEl.textContent = '显示';
+			}
+		}
+
 		function updateInitData(data) {
 			currentVersion = data.version ? `v${data.version}` : '-';
-			currentPassword = data.password || '';
 			currentWifiSsid = data.wifiSsid || '-';
+			currentPassword = data.password || '-';
 			currentBatteryMv = typeof data.batteryMv === 'number' ? data.batteryMv : 0;
 			if (typeof data.maxCards === 'number' && data.maxCards > 0) {
 				maxCards = data.maxCards;
@@ -452,19 +503,6 @@
 
 			updateCardData(data.cards);
 			updateFingerprintData(data.fingers);
-		}
-
-		function renderHomePassword() {
-			const pwdEl = document.getElementById('home-current-password');
-			const toggleBtn = document.getElementById('toggle-home-pwd');
-			if (!currentPassword) {
-				pwdEl.textContent = '-';
-				toggleBtn.style.display = 'none';
-				return;
-			}
-			toggleBtn.style.display = 'inline-block';
-			pwdEl.textContent = showHomePassword ? currentPassword : '•'.repeat(currentPassword.length);
-			toggleBtn.textContent = showHomePassword ? '隐藏' : '显示';
 		}
 
 		function updateCardData(newCards) {
@@ -528,16 +566,22 @@
 		}
 
 		function validateWifiName(input) {
-			input.value = input.value.replace(/[^A-Za-z0-9_-]/g, '');
-			if (input.value.length === 0) {
+			input.value = input.value.replace(/[\u0000-\u001F\u007F]/g, '');
+			const val = input.value;
+			const trimmed = val.trim();
+			if (val.length === 0) {
 				setValidationMsg('wifi-name-message', '', '');
+			} else if (trimmed.length === 0) {
+				setValidationMsg('wifi-name-message', '不能全为空格', 'warn');
+			} else if (getUtf8ByteLength(trimmed) > 31) {
+				setValidationMsg('wifi-name-message', 'UTF-8长度不能超过31字节', 'warn');
 			} else {
 				setValidationMsg('wifi-name-message', '✓ 格式正确', 'ok');
 			}
 		}
 
 		function validateWifiPassword(input) {
-			input.value = input.value.replace(/[^A-Za-z0-9_-]/g, '');
+			input.value = input.value.replace(/[^\x20-\x7E]/g, '');
 			const val = input.value;
 			if (val.length === 0) {
 				setValidationMsg('wifi-password-message', '', '');
@@ -573,26 +617,25 @@
 		function initButtonHandlers() {
 			document.getElementById('remote-unlock').addEventListener('click', () => {
 				if (sendMessage('remote_unlock')) {
-					showLoading('正在开锁...', 3000);
+					showLoading('正在开锁...', 4000);
 				}
 			});
 
 			document.getElementById('toggle-home-pwd').addEventListener('click', () => {
-				showHomePassword = !showHomePassword;
+				isHomePwdVisible = !isHomePwdVisible;
 				renderHomePassword();
 			});
 
 			document.getElementById('save-settings').addEventListener('click', saveSettings);
 
 			document.getElementById('device-info').addEventListener('click', () => {
-				const pwdDisplay = currentPassword ? (showHomePassword ? currentPassword : '••••••') : '-';
 				showAlert(
 					`WiFi名称: ${currentWifiSsid}\n` +
+					`门锁密码: ${currentPassword}\n` +
 					`固件版本: ${currentVersion}\n` +
 					`电池电压: ${formatBatteryText(currentBatteryMv)}\n` +
 					`指纹数量: ${fingerprintData.length}/${maxFingers}\n` +
-					`卡片数量: ${cardData.length}/${maxCards}\n` +
-					`当前密码: ${pwdDisplay}`,
+					`卡片数量: ${cardData.length}/${maxCards}`,
 					'确定'
 				);
 			});
@@ -607,12 +650,13 @@
 			const wifiPassword = document.getElementById('wifi-password').value;
 			const lockPassword = document.getElementById('lock-password').value;
 
-			if (!/^[A-Za-z0-9_-]{1,31}$/.test(wifiName)) {
-				showAlert('WiFi名称需为 1-31 位字母、数字、下划线或短横线', '好的');
+			const ssidBytes = getUtf8ByteLength(wifiName);
+			if (ssidBytes < 1 || ssidBytes > 31 || /[\u0000-\u001F\u007F]/.test(wifiName)) {
+				showAlert('WiFi名称需为 1-31 字节可见字符，且不可全为空格', '好的');
 				return;
 			}
-			if (!/^[A-Za-z0-9_-]{8,63}$/.test(wifiPassword)) {
-				showAlert('WiFi密码需为 8-63 位字母、数字、下划线或短横线', '好的');
+			if (!/^[\x20-\x7E]{8,63}$/.test(wifiPassword)) {
+				showAlert('WiFi密码需为 8-63 位可见 ASCII 字符', '好的');
 				return;
 			}
 			if (!/^[0-9]{6}$/.test(lockPassword)) {
@@ -620,8 +664,14 @@
 				return;
 			}
 
-			if (sendMessage(`save_settings:${wifiName},${wifiPassword},${lockPassword}`)) {
-				showLoading('正在保存...', 4000);
+			const payload = JSON.stringify({
+				cmd: 'save_settings',
+				ssid: wifiName,
+				wifiPass: wifiPassword,
+				passcode: lockPassword
+			});
+			if (sendMessage(payload)) {
+				showLoading('正在保存...', 6000);
 			}
 		}
 
@@ -895,7 +945,7 @@
 						: `delete_fingerprint:${this.itemToDelete}`;
 				}
 				if (sendMessage(message)) {
-					showLoading('正在处理...', 4000);
+					showLoading('正在处理...', 8000);
 				}
 				this.hideDeleteModal();
 			}

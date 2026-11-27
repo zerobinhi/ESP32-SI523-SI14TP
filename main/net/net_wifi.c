@@ -44,6 +44,8 @@ static uint8_t s_sta_count = 0U;
 static SemaphoreHandle_t s_cfg_mutex = NULL;
 static esp_event_handler_instance_t s_evt_inst = NULL;
 static net_dns_handle_t s_dns_handle = NULL;
+static bool s_wifi_initialized = false;
+static bool s_ap_running = false;
 
 static net_wifi_sta_cb_t s_sta_cb = NULL;
 static void *s_sta_ctx = NULL;
@@ -64,6 +66,15 @@ static void cfg_unlock(void)
     }
 }
 
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0U)
+    {
+        *p++ = 0U;
+    }
+}
+
 static esp_err_t persist_ap_store(const char *ssid, const char *password)
 {
     net_ap_store_t store = {
@@ -73,7 +84,9 @@ static esp_err_t persist_ap_store(const char *ssid, const char *password)
     strncpy(store.ssid, ssid, LOCK_AP_SSID_BUF_LEN - 1U);
     strncpy(store.password, password, LOCK_AP_PASS_BUF_LEN - 1U);
 
-    return svc_storage_set_blob(NULL, LOCK_NVS_NS_NET, LOCK_NVS_KEY_AP_CFG, &store, sizeof(store));
+    esp_err_t ret = svc_storage_set_blob(NULL, LOCK_NVS_NS_NET, LOCK_NVS_KEY_AP_CFG, &store, sizeof(store));
+    secure_zero(&store, sizeof(store));
+    return ret;
 }
 
 bool net_wifi_is_valid_token(const char *str, size_t min_len, size_t max_len)
@@ -95,6 +108,55 @@ bool net_wifi_is_valid_token(const char *str, size_t min_len, size_t max_len)
                   (c >= 'a' && c <= 'z') ||
                   (c == '_') || (c == '-');
         if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool net_wifi_is_valid_ssid(const char *ssid)
+{
+    if (ssid == NULL)
+    {
+        return false;
+    }
+    size_t len = strlen(ssid);
+    if (len < 1U || len > LOCK_AP_MAX_SSID_LEN)
+    {
+        return false;
+    }
+    bool has_non_space = false;
+    for (size_t i = 0; i < len; i++)
+    {
+        uint8_t b = (uint8_t)ssid[i];
+        if (b < 0x20U || b == 0x7FU)
+        {
+            return false;
+        }
+        if (b != (uint8_t)' ')
+        {
+            has_non_space = true;
+        }
+    }
+    return has_non_space;
+}
+
+bool net_wifi_is_valid_password(const char *password)
+{
+    if (password == NULL)
+    {
+        return false;
+    }
+    size_t len = strlen(password);
+    if (len < LOCK_AP_MIN_PASS_LEN || len > LOCK_AP_MAX_PASS_LEN)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++)
+    {
+        uint8_t b = (uint8_t)password[i];
+        if (b < 0x20U || b > 0x7EU)
         {
             return false;
         }
@@ -177,8 +239,7 @@ esp_err_t net_wifi_get_ap_ip_str(char *out_buf, size_t buf_size)
 
 esp_err_t net_wifi_save_ap_config(const char *ssid, const char *password)
 {
-    ESP_RETURN_ON_FALSE(net_wifi_is_valid_token(ssid, 1U, LOCK_AP_MAX_SSID_LEN) &&
-                        net_wifi_is_valid_token(password, LOCK_AP_MIN_PASS_LEN, LOCK_AP_MAX_PASS_LEN),
+    ESP_RETURN_ON_FALSE(net_wifi_is_valid_ssid(ssid) && net_wifi_is_valid_password(password),
                         ESP_ERR_INVALID_ARG, TAG, "Invalid Wi-Fi credentials");
 
     ESP_RETURN_ON_ERROR(persist_ap_store(ssid, password), TAG, "Persist AP config failed");
@@ -231,8 +292,8 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
         store_len == sizeof(store) &&
         store.magic == NET_WIFI_AP_STORE_MAGIC &&
         store.version == NET_WIFI_AP_STORE_VERSION &&
-        net_wifi_is_valid_token(store.ssid, 1U, LOCK_AP_MAX_SSID_LEN) &&
-        net_wifi_is_valid_token(store.password, LOCK_AP_MIN_PASS_LEN, LOCK_AP_MAX_PASS_LEN))
+        net_wifi_is_valid_ssid(store.ssid) &&
+        net_wifi_is_valid_password(store.password))
     {
         strncpy(s_ap_ssid, store.ssid, LOCK_AP_SSID_BUF_LEN - 1U);
         s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
@@ -249,6 +310,7 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
         (void)persist_ap_store(s_ap_ssid, s_ap_pass);
         ESP_LOGW(TAG, "SoftAP config missing or invalid (%s), applied defaults", esp_err_to_name(store_err));
     }
+    secure_zero(&store, sizeof(store));
 
     wifi_config_t wifi_cfg = {
         .ap = {
@@ -262,8 +324,14 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
     memcpy(wifi_cfg.ap.password, s_ap_pass, strlen(s_ap_pass));
 
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), TAG, "esp_wifi_set_mode failed");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg), TAG, "esp_wifi_set_config failed");
+    esp_err_t cfg_ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg);
+    secure_zero(wifi_cfg.ap.password, sizeof(wifi_cfg.ap.password));
+    ESP_RETURN_ON_ERROR(cfg_ret, TAG, "esp_wifi_set_config failed");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "esp_wifi_start failed");
+    cfg_lock();
+    s_wifi_initialized = true;
+    s_ap_running = true;
+    cfg_unlock();
     ESP_LOGI(TAG, "SoftAP started (SSID=%s, ch=%d)", s_ap_ssid, LOCK_AP_CHANNEL);
 
     esp_netif_ip_info_t ip_info;
@@ -295,4 +363,63 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
     }
 
     return ESP_OK;
+}
+
+esp_err_t net_wifi_suspend_ap(void)
+{
+    if (!s_wifi_initialized)
+    {
+        return ESP_OK;
+    }
+    cfg_lock();
+    bool running = s_ap_running;
+    cfg_unlock();
+    if (!running)
+    {
+        return ESP_OK;
+    }
+
+    esp_err_t err = esp_wifi_stop();
+    if (err == ESP_OK || err == ESP_ERR_WIFI_NOT_INIT || err == ESP_ERR_WIFI_NOT_STARTED)
+    {
+        cfg_lock();
+        s_ap_running = false;
+        cfg_unlock();
+        if (err == ESP_OK)
+        {
+            ESP_LOGI(TAG, "SoftAP suspended for light sleep");
+        }
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "SoftAP suspend failed: %s", esp_err_to_name(err));
+    return err;
+}
+
+esp_err_t net_wifi_resume_ap(void)
+{
+    if (!s_wifi_initialized)
+    {
+        return ESP_OK;
+    }
+    cfg_lock();
+    bool running = s_ap_running;
+    cfg_unlock();
+    if (running)
+    {
+        return ESP_OK;
+    }
+
+    esp_err_t err = esp_wifi_start();
+    if (err == ESP_OK)
+    {
+        cfg_lock();
+        s_ap_running = true;
+        cfg_unlock();
+        ESP_LOGI(TAG, "SoftAP resumed after wakeup");
+    }
+    else
+    {
+        ESP_LOGW(TAG, "SoftAP resume failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }

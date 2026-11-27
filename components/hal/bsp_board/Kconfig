@@ -121,6 +121,13 @@ menu "Smart Lock Board & System Configuration"
             range 15 600
             default 120
 
+        config LOCK_WIFI_STOP_ON_SLEEP
+            bool "Stop SoftAP RF during Light Sleep when no station connected"
+            default y
+            help
+                Stops Wi-Fi SoftAP beacons when entering Light Sleep with 0 clients,
+                reducing idle sleep current while automatically restarting SoftAP on wake.
+
         config LOCK_DEFAULT_AP_SSID
             string "Captive Portal SoftAP Default SSID"
             default "ESP32SmartLock"

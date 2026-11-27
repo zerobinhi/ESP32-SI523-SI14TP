@@ -43,8 +43,36 @@ static void on_ws_clients_changed(uint8_t ws_clients, void *ctx)
 static bool pwr_web_clients_busy(void *ctx)
 {
     (void)ctx;
+    if (svc_power_is_manual_sleep())
+    {
+        return false;
+    }
     /* Keep SoftAP awake while any station is associated or WebSocket session is open */
     return (net_wifi_get_sta_count() > 0U) || net_web_portal_has_clients();
+}
+
+static esp_err_t pwr_web_pre_sleep(void *ctx)
+{
+    (void)ctx;
+    if (!svc_power_is_manual_sleep() &&
+        (net_wifi_get_sta_count() > 0U || net_web_portal_has_clients()))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+#if LOCK_WIFI_STOP_ON_SLEEP
+    return net_wifi_suspend_ap();
+#else
+    return ESP_OK;
+#endif
+}
+
+static void pwr_web_post_wake(bool gpio_triggered, void *ctx)
+{
+    (void)gpio_triggered;
+    (void)ctx;
+#if LOCK_WIFI_STOP_ON_SLEEP
+    (void)net_wifi_resume_ap();
+#endif
 }
 
 void app_main(void)
@@ -65,6 +93,8 @@ void app_main(void)
         .name = "net_web_portal",
         .wakeup_gpio = GPIO_NUM_NC,
         .is_busy = pwr_web_clients_busy,
+        .on_pre_sleep = pwr_web_pre_sleep,
+        .on_post_wake = pwr_web_post_wake,
     };
     report_step("Power Web Hook", svc_power_register(&web_pwr));
 

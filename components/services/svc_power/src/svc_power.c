@@ -20,6 +20,8 @@ static const char *TAG = "svc_power";
 
 #define SVC_POWER_POLL_PERIOD_MS       500U
 #define SVC_POWER_PRE_SLEEP_SETTLE_MS  50U
+#define SVC_POWER_MANUAL_BUSY_STEP_MS  100U
+#define SVC_POWER_MANUAL_BUSY_STEPS    20U
 
 static SemaphoreHandle_t s_pwr_mutex = NULL;
 static TaskHandle_t s_pwr_task = NULL;
@@ -27,6 +29,8 @@ static portMUX_TYPE s_activity_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static int64_t s_last_activity_us = 0;
 static uint32_t s_idle_timeout_sec = LOCK_IDLE_SLEEP_SEC;
+static volatile bool s_manual_sleep_req = false;
+static volatile bool s_manual_sleep_active = false;
 
 static svc_power_participant_t s_participants[LOCK_PWR_MAX_PARTICIPANTS];
 static size_t s_participant_count = 0;
@@ -46,6 +50,24 @@ int64_t svc_power_get_last_activity_us(void)
     ts = s_last_activity_us;
     portEXIT_CRITICAL(&s_activity_lock);
     return ts;
+}
+
+esp_err_t svc_power_request_sleep_now(void)
+{
+    TaskHandle_t task = s_pwr_task;
+    ESP_RETURN_ON_FALSE(task != NULL, ESP_ERR_INVALID_STATE, TAG, "svc_power task not running");
+
+    portENTER_CRITICAL(&s_activity_lock);
+    s_manual_sleep_req = true;
+    portEXIT_CRITICAL(&s_activity_lock);
+
+    xTaskNotifyGive(task);
+    return ESP_OK;
+}
+
+bool svc_power_is_manual_sleep(void)
+{
+    return s_manual_sleep_active;
 }
 
 static size_t snapshot_participants(svc_power_participant_t *out_list, size_t max_items)
@@ -115,23 +137,54 @@ static void power_task(void *arg)
 
     while (1)
     {
-        vTaskDelay(pdMS_TO_TICKS(SVC_POWER_POLL_PERIOD_MS));
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SVC_POWER_POLL_PERIOD_MS));
+
+        bool manual_sleep = false;
+        portENTER_CRITICAL(&s_activity_lock);
+        if (s_manual_sleep_req)
+        {
+            s_manual_sleep_req = false;
+            manual_sleep = true;
+        }
+        portEXIT_CRITICAL(&s_activity_lock);
 
         size_t count = snapshot_participants(snapshot, LOCK_PWR_MAX_PARTICIPANTS);
-        if (any_participant_busy(snapshot, count))
-        {
-            svc_power_touch_activity();
-            continue;
-        }
+        s_manual_sleep_active = manual_sleep;
 
-        int64_t now = esp_timer_get_time();
-        int64_t last_activity = svc_power_get_last_activity_us();
-        if ((now - last_activity) < ((int64_t)s_idle_timeout_sec * 1000000LL))
+        if (manual_sleep)
         {
-            continue;
+            for (uint8_t wait_i = 0;
+                 wait_i < SVC_POWER_MANUAL_BUSY_STEPS && any_participant_busy(snapshot, count);
+                 wait_i++)
+            {
+                vTaskDelay(pdMS_TO_TICKS(SVC_POWER_MANUAL_BUSY_STEP_MS));
+            }
+            if (any_participant_busy(snapshot, count))
+            {
+                ESP_LOGW(TAG, "Manual sleep aborted: subsystem still busy");
+                s_manual_sleep_active = false;
+                svc_power_touch_activity();
+                continue;
+            }
+            ESP_LOGI(TAG, "Manual sleep requested, preparing light sleep");
         }
+        else
+        {
+            if (any_participant_busy(snapshot, count))
+            {
+                svc_power_touch_activity();
+                continue;
+            }
 
-        ESP_LOGI(TAG, "Idle timeout (%lus), preparing light sleep", (unsigned long)s_idle_timeout_sec);
+            int64_t now = esp_timer_get_time();
+            int64_t last_activity = svc_power_get_last_activity_us();
+            if ((now - last_activity) < ((int64_t)s_idle_timeout_sec * 1000000LL))
+            {
+                continue;
+            }
+
+            ESP_LOGI(TAG, "Idle timeout (%lus), preparing light sleep", (unsigned long)s_idle_timeout_sec);
+        }
 
         bool pre_sleep_ok = true;
         size_t pre_sleep_ran = 0;
@@ -160,6 +213,7 @@ static void power_task(void *arg)
                     snapshot[i].on_post_wake(false, snapshot[i].ctx);
                 }
             }
+            s_manual_sleep_active = false;
             svc_power_touch_activity();
             continue;
         }
@@ -167,6 +221,7 @@ static void power_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(SVC_POWER_PRE_SLEEP_SETTLE_MS));
 
         bool wake_cfg_ok = true;
+        size_t wakeup_pin_cnt = 0U;
         for (size_t i = 0; i < count; i++)
         {
             if (snapshot[i].wakeup_gpio == GPIO_NUM_NC)
@@ -187,6 +242,13 @@ static void power_task(void *arg)
                 wake_cfg_ok = false;
                 break;
             }
+            wakeup_pin_cnt++;
+        }
+
+        if (wake_cfg_ok && wakeup_pin_cnt == 0U)
+        {
+            ESP_LOGE(TAG, "No valid wakeup GPIO registered, refusing light sleep");
+            wake_cfg_ok = false;
         }
 
         if (wake_cfg_ok)
@@ -212,6 +274,7 @@ static void power_task(void *arg)
                 wakeup_mask = esp_sleep_get_wakeup_causes();
                 if (wakeup_mask & BIT(ESP_SLEEP_WAKEUP_GPIO))
                 {
+                    bool any_active = false;
                     /* Sample wakeup pins BEFORE UART logging or releasing holds to catch 8ms IRQ pulses */
                     for (size_t i = 0; i < count; i++)
                     {
@@ -219,6 +282,21 @@ static void power_task(void *arg)
                         {
                             int expected = (snapshot[i].wakeup_level == GPIO_INTR_HIGH_LEVEL) ? 1 : 0;
                             pin_active[i] = (gpio_get_level(snapshot[i].wakeup_gpio) == expected);
+                            if (pin_active[i])
+                            {
+                                any_active = true;
+                            }
+                        }
+                    }
+                    /* If an 8ms pulse IRQ already returned high during crystal/flash wake, trigger pulse participants */
+                    if (!any_active)
+                    {
+                        for (size_t i = 0; i < count; i++)
+                        {
+                            if (snapshot[i].pulse_wakeup && snapshot[i].wakeup_gpio != GPIO_NUM_NC)
+                            {
+                                pin_active[i] = true;
+                            }
                         }
                     }
                 }
@@ -244,6 +322,7 @@ static void power_task(void *arg)
             svc_power_touch_activity();
         }
 
+        s_manual_sleep_active = false;
         restore_wakeup_pins(snapshot, count);
 
         for (size_t i = 0; i < count; i++)
