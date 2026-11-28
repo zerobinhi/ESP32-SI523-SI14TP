@@ -26,6 +26,25 @@ static volatile bool s_unlocked = false;
 static volatile bool s_deiniting = false;
 static volatile bool s_cb_in_flight = false;
 
+static void relock_if_expired(const char *log_suffix)
+{
+    portENTER_CRITICAL(&s_cb_spin);
+    int64_t deadline_us = s_relock_deadline_us;
+    bool should_lock = (!s_deiniting && s_unlocked && esp_timer_get_time() >= deadline_us);
+    if (should_lock)
+    {
+        s_relock_deadline_us = 0;
+    }
+    portEXIT_CRITICAL(&s_cb_spin);
+
+    if (should_lock)
+    {
+        (void)bsp_board_gpio_set(LOCK_ACTUATOR_PIN, false);
+        s_unlocked = false;
+        ESP_LOGI(TAG, "Lock actuator re-locked%s", log_suffix);
+    }
+}
+
 static void relock_timer_cb(void *arg)
 {
     (void)arg;
@@ -36,7 +55,6 @@ static void relock_timer_cb(void *arg)
         return;
     }
     s_cb_in_flight = true;
-    int64_t deadline_us = s_relock_deadline_us;
     SemaphoreHandle_t mtx = s_lock_mutex;
     portEXIT_CRITICAL(&s_cb_spin);
 
@@ -44,39 +62,11 @@ static void relock_timer_cb(void *arg)
      * Compare against s_relock_deadline_us instead of esp_timer_is_active(), because
      * ESP-IDF sets FL_CALLBACK_IS_RUNNING while this one-shot callback executes.
      */
-    if (mtx != NULL && xSemaphoreTake(mtx, pdMS_TO_TICKS(DRV_LOCK_CB_MUTEX_WAIT_MS)) == pdTRUE)
+    bool locked = (mtx != NULL && xSemaphoreTake(mtx, pdMS_TO_TICKS(DRV_LOCK_CB_MUTEX_WAIT_MS)) == pdTRUE);
+    relock_if_expired(locked ? "" : " (mutex timeout fallback)");
+    if (locked)
     {
-        portENTER_CRITICAL(&s_cb_spin);
-        deadline_us = s_relock_deadline_us;
-        portEXIT_CRITICAL(&s_cb_spin);
-
-        if (!s_deiniting && s_unlocked && esp_timer_get_time() >= deadline_us)
-        {
-            (void)bsp_board_gpio_set(LOCK_ACTUATOR_PIN, false);
-            s_unlocked = false;
-            portENTER_CRITICAL(&s_cb_spin);
-            s_relock_deadline_us = 0;
-            portEXIT_CRITICAL(&s_cb_spin);
-            ESP_LOGI(TAG, "Lock actuator re-locked");
-        }
         xSemaphoreGive(mtx);
-    }
-    else
-    {
-        portENTER_CRITICAL(&s_cb_spin);
-        deadline_us = s_relock_deadline_us;
-        portEXIT_CRITICAL(&s_cb_spin);
-
-        if (!s_deiniting && s_unlocked && esp_timer_get_time() >= deadline_us)
-        {
-            /* Fallback fail-safe: always return door latch to locked state even if mutex contended */
-            (void)bsp_board_gpio_set(LOCK_ACTUATOR_PIN, false);
-            s_unlocked = false;
-            portENTER_CRITICAL(&s_cb_spin);
-            s_relock_deadline_us = 0;
-            portEXIT_CRITICAL(&s_cb_spin);
-            ESP_LOGW(TAG, "Lock actuator re-locked (mutex timeout fallback)");
-        }
     }
 
     portENTER_CRITICAL(&s_cb_spin);
@@ -138,7 +128,14 @@ esp_err_t drv_lock_deinit(void)
         (void)esp_timer_stop(s_relock_timer);
     }
 
-    for (uint32_t waited = 0; waited < DRV_LOCK_DEINIT_WAIT_MS; waited += 5U)
+    TickType_t wait_step_ticks = pdMS_TO_TICKS(5);
+    if (wait_step_ticks == 0U)
+    {
+        wait_step_ticks = 1U;
+    }
+    const uint32_t step_ms = (uint32_t)(wait_step_ticks * portTICK_PERIOD_MS);
+
+    for (uint32_t waited = 0; waited < DRV_LOCK_DEINIT_WAIT_MS; waited += step_ms)
     {
         portENTER_CRITICAL(&s_cb_spin);
         bool busy = s_cb_in_flight;
@@ -147,7 +144,7 @@ esp_err_t drv_lock_deinit(void)
         {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(wait_step_ticks);
     }
 
     if (s_relock_timer != NULL)

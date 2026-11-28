@@ -46,6 +46,11 @@ bool net_web_portal_has_clients(void);
 uint8_t net_web_portal_get_client_count(void);
 
 /**
+ * @brief Trigger graceful close of all active WebSocket client sessions before SoftAP suspend.
+ */
+void net_web_portal_disconnect_all(void);
+
+/**
  * @brief Forward business/sensor domain notifications from app_lock_mgr to WebSocket clients.
  */
 void net_web_portal_on_lock_event(const app_lock_net_evt_t *evt, void *user_ctx);

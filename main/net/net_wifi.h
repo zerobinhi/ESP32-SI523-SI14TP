@@ -30,11 +30,6 @@ typedef void (*net_wifi_sta_cb_t)(uint8_t sta_count, void *user_ctx);
 esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx);
 
 /**
- * @brief Validate ASCII token rules for legacy callers.
- */
-bool net_wifi_is_valid_token(const char *str, size_t min_len, size_t max_len);
-
-/**
  * @brief Validate SoftAP SSID (1..31 bytes printable UTF-8, no ASCII control characters).
  */
 bool net_wifi_is_valid_ssid(const char *ssid);

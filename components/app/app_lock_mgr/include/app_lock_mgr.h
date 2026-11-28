@@ -25,6 +25,7 @@ typedef enum
     APP_LOCK_NET_EVT_CARD_LIST,       /**< RFID card library changed -> push list */
     APP_LOCK_NET_EVT_FINGER_LIST,     /**< Fingerprint library changed -> push list */
     APP_LOCK_NET_EVT_BATTERY,         /**< Battery voltage / tier updated */
+    APP_LOCK_NET_EVT_ENROLL_PROGRESS, /**< Fingerprint enrollment progress step */
 } app_lock_net_evt_type_t;
 
 typedef struct
@@ -34,6 +35,8 @@ typedef struct
     bool success;
     int battery_mv;
     uint8_t battery_level;
+    uint8_t enroll_step;
+    uint8_t enroll_total_steps;
 } app_lock_net_evt_t;
 
 /**
@@ -73,11 +76,6 @@ void app_lock_mgr_cancel_add_card(void);
  * @brief Delete a registered RFID card UID and update UI/portal state.
  */
 esp_err_t app_lock_mgr_delete_card(const uint8_t *uid, uint8_t uid_len);
-
-/**
- * @brief Delete a registered RFID card by legacy 64-bit decimal ID fallback.
- */
-esp_err_t app_lock_mgr_delete_card_legacy(uint64_t legacy_id);
 
 /**
  * @brief Clear all registered RFID cards and update UI/portal state.

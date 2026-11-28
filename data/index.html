@@ -274,21 +274,15 @@
 		let toastTimer = null;
 
 		// ==================== 工具函数 ====================
-		function sendMessage(message) {
+		function sendWs(payload, silent = false) {
 			if (!websocket || websocket.readyState !== WebSocket.OPEN) {
-				showAlert('设备未连接，请检查网络', '好的');
+				if (!silent) {
+					showAlert('设备未连接，请检查网络', '好的');
+				}
 				return false;
 			}
-			websocket.send(message);
+			websocket.send(JSON.stringify(payload));
 			return true;
-		}
-
-		function sendRawWs(payload) {
-			if (websocket && websocket.readyState === WebSocket.OPEN) {
-				websocket.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
-				return true;
-			}
-			return false;
 		}
 
 		function getUtf8ByteLength(str) {
@@ -361,7 +355,7 @@
 		function startHeartbeat() {
 			stopHeartbeat();
 			heartbeatTimer = setInterval(() => {
-				sendRawWs({ cmd: 'ping' });
+				sendWs({ cmd: 'ping' }, true);
 			}, 20000);
 		}
 
@@ -391,10 +385,6 @@
 						hideLoading();
 						updateFingerprintData(data.data);
 						break;
-					case 'status':
-						hideLoading();
-						showSuccessToast(data.message);
-						break;
 					case 'init_data':
 						hideLoading();
 						updateConnectionStatus(true, '已连接');
@@ -410,6 +400,15 @@
 							document.getElementById('home-battery-voltage').textContent = formatBatteryText(currentBatteryMv);
 						}
 						break;
+					case 'enroll_progress': {
+						const alertEl = document.getElementById('alert-modal');
+						if (alertEl && alertEl.style.display === 'flex' && typeof data.step === 'number') {
+							const total = data.totalSteps || 5;
+							document.getElementById('alert-message').textContent =
+								`正在录入指纹（已完成 ${data.step}/${total} 次）\n请按照门锁提示抬起并再次按压手指`;
+						}
+						break;
+					}
 					default:
 						console.warn('未知消息类型:', data.type);
 				}
@@ -616,7 +615,7 @@
 		// ==================== 按钮与设置 ====================
 		function initButtonHandlers() {
 			document.getElementById('remote-unlock').addEventListener('click', () => {
-				if (sendMessage('remote_unlock')) {
+				if (sendWs({ cmd: 'remote_unlock' })) {
 					showLoading('正在开锁...', 4000);
 				}
 			});
@@ -664,13 +663,12 @@
 				return;
 			}
 
-			const payload = JSON.stringify({
+			if (sendWs({
 				cmd: 'save_settings',
 				ssid: wifiName,
 				wifiPass: wifiPassword,
 				passcode: lockPassword
-			});
-			if (sendMessage(payload)) {
+			})) {
 				showLoading('正在保存...', 6000);
 			}
 		}
@@ -768,9 +766,9 @@
 
 				// 卡片操作
 				document.getElementById('add-card').addEventListener('click', () => {
-					if (sendMessage('add_card')) {
+					if (sendWs({ cmd: 'add_card' })) {
 						showAlert('请把卡片放在门锁刷卡区', '取消添加', () => {
-							sendMessage('cancel_add_card');
+							sendWs({ cmd: 'cancel_add_card' });
 						});
 					}
 				});
@@ -780,16 +778,16 @@
 				});
 
 				document.getElementById('refresh-cards').addEventListener('click', () => {
-					if (sendMessage('refresh_cards')) {
+					if (sendWs({ cmd: 'refresh_cards' })) {
 						showLoading('正在同步...', 4000);
 					}
 				});
 
 				// 指纹操作
 				document.getElementById('add-fingerprint').addEventListener('click', () => {
-					if (sendMessage('add_fingerprint')) {
+					if (sendWs({ cmd: 'add_fingerprint' })) {
 						showAlert('请将手指按在指纹传感器上，按提示重复按压完成录入', '取消录入', () => {
-							sendMessage('cancel_add_fingerprint');
+							sendWs({ cmd: 'cancel_add_fingerprint' });
 						});
 					}
 				});
@@ -799,7 +797,7 @@
 				});
 
 				document.getElementById('refresh-fingerprints').addEventListener('click', () => {
-					if (sendMessage('refresh_fingerprints')) {
+					if (sendWs({ cmd: 'refresh_fingerprints' })) {
 						showLoading('正在同步...', 4000);
 					}
 				});
@@ -833,8 +831,7 @@
 
 				const fragment = document.createDocumentFragment();
 				cardData.forEach((card, index) => {
-					const idStr = card.cardId != null ? String(card.cardId) : String(card.cardNumber || '');
-					const hexStr = card.cardHex || Number(card.cardNumber || 0).toString(16).toUpperCase().padStart(8, '0');
+					const idStr = card.cardId != null ? String(card.cardId) : '';
 
 					const item = document.createElement('div');
 					item.className = 'list-item';
@@ -848,7 +845,7 @@
 
 					const sub = document.createElement('span');
 					sub.className = 'list-item-sub';
-					sub.textContent = `卡号: ${hexStr}`;
+					sub.textContent = `卡号: ${idStr}`;
 
 					const btn = document.createElement('button');
 					btn.type = 'button';
@@ -936,15 +933,13 @@
 				this.onAlertConfirm = null;
 			},
 			handleDeleteConfirm() {
-				let message;
-				if (this.deleteAction === 'clear') {
-					message = this.deleteType === 'card' ? 'clear_cards' : 'clear_fingerprints';
-				} else {
-					message = this.deleteType === 'card'
-						? `delete_card:${this.itemToDelete}`
-						: `delete_fingerprint:${this.itemToDelete}`;
-				}
-				if (sendMessage(message)) {
+				const payload = this.deleteAction === 'clear'
+					? { cmd: this.deleteType === 'card' ? 'clear_cards' : 'clear_fingerprints' }
+					: {
+						cmd: this.deleteType === 'card' ? 'delete_card' : 'delete_fingerprint',
+						arg: String(this.itemToDelete)
+					};
+				if (sendWs(payload)) {
 					showLoading('正在处理...', 8000);
 				}
 				this.hideDeleteModal();

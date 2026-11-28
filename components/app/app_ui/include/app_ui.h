@@ -65,7 +65,6 @@ void app_ui_update_battery(int voltage_mv, uint8_t level);
 void app_ui_update_wifi(uint8_t sta_count, uint8_t ws_clients);
 
 /* Screen transitions & interactive notifications (thread-safe, non-blocking) */
-void app_ui_show_idle(void);
 void app_ui_show_pin_input(uint8_t entered_len);
 void app_ui_show_pin_cleared(void);
 void app_ui_show_pin_too_short(uint8_t entered_len);

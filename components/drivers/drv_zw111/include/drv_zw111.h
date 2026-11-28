@@ -108,11 +108,6 @@ bool drv_zw111_is_active(void);
 bool drv_zw111_is_enrolling(void);
 
 /**
- * @brief Return thread-safe count of templates cached from the sensor index table.
- */
-uint8_t drv_zw111_get_finger_count(void);
-
-/**
  * @brief Copy sorted enrolled fingerprint IDs into caller buffer.
  *
  * @param[out] out_ids   Destination buffer
@@ -147,6 +142,11 @@ esp_err_t drv_zw111_request_clear_all(void);
  * @brief Power down / cancel active operations prior to system Light Sleep.
  */
 void drv_zw111_force_shutdown_for_sleep(void);
+
+/**
+ * @brief Force immediate UART teardown and power-off if graceful sleep handshake timed out.
+ */
+void drv_zw111_power_off_now(void);
 
 /**
  * @brief Notify fingerprint wakeup task that touch INT woke the MCU from Light Sleep.

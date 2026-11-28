@@ -58,7 +58,6 @@ typedef enum
 typedef enum
 {
     EVT_NONE = 0,
-    EVT_IDLE,
     EVT_PIN_DIGIT,
     EVT_PIN_CLEARED,
     EVT_PIN_SHORT,
@@ -686,18 +685,18 @@ static void start_transition(ui_scene_t old_scene, const ui_state_t *new_state, 
     }
 }
 
+static void set_idle_state(ui_state_t *st, int64_t t_ms)
+{
+    *st = (ui_state_t){.scene = SCENE_IDLE, .enter_ms = t_ms};
+    strncpy(st->status_tag, "LOCK", sizeof(st->status_tag) - 1);
+}
+
 static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
 {
     ui_state_t next = s_ui;
 
     switch (evt->type)
     {
-    case EVT_IDLE:
-        next = (ui_state_t){.scene = SCENE_IDLE, .enter_ms = t_ms};
-        strncpy(next.status_tag, "LOCK", sizeof(next.status_tag) - 1);
-        start_transition(s_ui.scene, &next, -1, t_ms, frame);
-        break;
-
     case EVT_PIN_DIGIT:
         if (s_ui.scene != SCENE_PIN_INPUT || s_ui.shake_on_enter)
         {
@@ -1030,8 +1029,7 @@ static void handle_ui_event(const ui_event_t *evt, int64_t t_ms, uint32_t frame)
         break;
 
     case EVT_WAKE_UP:
-        s_ui = (ui_state_t){.scene = SCENE_IDLE, .enter_ms = t_ms};
-        strncpy(s_ui.status_tag, "LOCK", sizeof(s_ui.status_tag) - 1);
+        set_idle_state(&s_ui, t_ms);
         s_transition_active = false;
         render_scene_frame(s_canvas, t_ms, frame);
         (void)drv_oled_present_buffer(s_canvas, true);
@@ -1098,8 +1096,8 @@ static void ui_task(void *arg)
         int64_t t_ms = now_ms();
         if (s_ui.scene != SCENE_IDLE && s_ui.duration_ms > 0 && (t_ms - s_ui.enter_ms) >= s_ui.duration_ms)
         {
-            ui_state_t idle = {.scene = SCENE_IDLE, .enter_ms = t_ms};
-            strncpy(idle.status_tag, "LOCK", sizeof(idle.status_tag) - 1);
+            ui_state_t idle;
+            set_idle_state(&idle, t_ms);
             start_transition(s_ui.scene, &idle, -1, t_ms, frame);
         }
 
@@ -1188,7 +1186,9 @@ esp_err_t app_ui_deinit(void)
             ui_event_t evt = {.type = EVT_DEINIT};
             if (xQueueSendToFront(s_ui_queue, &evt, pdMS_TO_TICKS(50)) != pdTRUE)
             {
-                (void)xQueueOverwrite(s_ui_queue, &evt);
+                ui_event_t dropped;
+                (void)xQueueReceive(s_ui_queue, &dropped, 0);
+                (void)xQueueSendToFront(s_ui_queue, &evt, 0);
             }
         }
         (void)xTaskAbortDelay(s_ui_task);
@@ -1243,12 +1243,6 @@ void app_ui_update_wifi(uint8_t sta_count, uint8_t ws_clients)
     state_unlock();
 
     ui_event_t evt = {.type = EVT_REFRESH_BAR};
-    post_event(&evt);
-}
-
-void app_ui_show_idle(void)
-{
-    ui_event_t evt = {.type = EVT_IDLE};
     post_event(&evt);
 }
 

@@ -4,6 +4,7 @@
  */
 
 #include "app_credentials.h"
+#include "bsp_board.h"
 #include "svc_storage.h"
 #include <esp_check.h>
 #include <esp_log.h>
@@ -28,15 +29,6 @@ static SemaphoreHandle_t s_cred_mutex = NULL;
 static char s_passcode[LOCK_PASSCODE_BUF_LEN] = {0};
 static app_card_record_t s_cards[LOCK_MAX_CARDS] = {0};
 static uint8_t s_card_count = 0;
-
-static void secure_zero(void *ptr, size_t len)
-{
-    volatile uint8_t *p = (volatile uint8_t *)ptr;
-    while (len-- > 0U)
-    {
-        *p++ = 0U;
-    }
-}
 
 static void cred_lock(void)
 {
@@ -68,20 +60,6 @@ bool app_cred_is_valid_card_uid(const uint8_t *uid, uint8_t uid_len)
         }
     }
     return false;
-}
-
-static uint64_t record_to_legacy_u64(const app_card_record_t *rec)
-{
-    if (rec == NULL || (rec->uid_len != 4U && rec->uid_len != 7U))
-    {
-        return 0ULL;
-    }
-    uint64_t val = 0ULL;
-    for (uint8_t i = 0; i < rec->uid_len; i++)
-    {
-        val = (val << 8) | rec->uid[i];
-    }
-    return val;
 }
 
 static void make_normalized_record(const uint8_t *uid, uint8_t uid_len, app_card_record_t *out)
@@ -150,21 +128,32 @@ esp_err_t app_cred_init(void)
     size_t pwd_len = sizeof(loaded_pwd);
     esp_err_t pwd_err = svc_storage_get_str(NULL, LOCK_NVS_NS_AUTH, LOCK_NVS_KEY_PIN,
                                             loaded_pwd, &pwd_len);
+    loaded_pwd[LOCK_PASSCODE_LEN] = '\0';
 
     app_card_store_t store = {0};
     size_t store_len = sizeof(store);
     esp_err_t store_err = svc_storage_get_blob(NULL, LOCK_NVS_NS_AUTH, LOCK_NVS_KEY_CARDS,
                                                &store, &store_len);
 
+    esp_err_t pwd_result = ESP_OK;
+
     cred_lock();
-    if (pwd_err == ESP_OK && app_cred_is_valid_passcode(loaded_pwd))
+    if (pwd_err == ESP_OK)
     {
-        memcpy(s_passcode, loaded_pwd, sizeof(s_passcode));
-        ESP_LOGI(TAG, "Passcode loaded from NVS");
+        if (app_cred_is_valid_passcode(loaded_pwd))
+        {
+            memcpy(s_passcode, loaded_pwd, sizeof(s_passcode));
+            ESP_LOGI(TAG, "Passcode loaded from NVS");
+        }
+        else
+        {
+            ESP_LOGE(TAG, "Stored passcode is invalid; refusing default fallback");
+            bsp_board_secure_zero(s_passcode, sizeof(s_passcode));
+            pwd_result = ESP_ERR_INVALID_STATE;
+        }
     }
-    else
+    else if (pwd_err == ESP_ERR_NVS_NOT_FOUND)
     {
-        ESP_LOGW(TAG, "Passcode missing or invalid (%s), applying default", esp_err_to_name(pwd_err));
         strncpy(s_passcode, LOCK_DEFAULT_PASSCODE, LOCK_PASSCODE_LEN);
         s_passcode[LOCK_PASSCODE_LEN] = '\0';
         esp_err_t save_err = svc_storage_set_str(NULL, LOCK_NVS_NS_AUTH,
@@ -172,7 +161,19 @@ esp_err_t app_cred_init(void)
         if (save_err != ESP_OK)
         {
             ESP_LOGE(TAG, "Persist default passcode failed (%s)", esp_err_to_name(save_err));
+            bsp_board_secure_zero(s_passcode, sizeof(s_passcode));
+            pwd_result = save_err;
         }
+        else
+        {
+            ESP_LOGI(TAG, "No saved passcode found; persisted default passcode");
+        }
+    }
+    else
+    {
+        ESP_LOGE(TAG, "Passcode load failed (%s); refusing default fallback", esp_err_to_name(pwd_err));
+        bsp_board_secure_zero(s_passcode, sizeof(s_passcode));
+        pwd_result = pwd_err;
     }
 
     memset(s_cards, 0, sizeof(s_cards));
@@ -209,9 +210,9 @@ esp_err_t app_cred_init(void)
         (void)persist_cards_locked();
     }
     cred_unlock();
-    secure_zero(loaded_pwd, sizeof(loaded_pwd));
+    bsp_board_secure_zero(loaded_pwd, sizeof(loaded_pwd));
 
-    return ESP_OK;
+    return pwd_result;
 }
 
 esp_err_t app_cred_deinit(void)
@@ -221,8 +222,8 @@ esp_err_t app_cred_deinit(void)
     {
         xSemaphoreTake(mtx, portMAX_DELAY);
     }
-    secure_zero(s_passcode, sizeof(s_passcode));
-    secure_zero(s_cards, sizeof(s_cards));
+    bsp_board_secure_zero(s_passcode, sizeof(s_passcode));
+    bsp_board_secure_zero(s_cards, sizeof(s_cards));
     s_card_count = 0U;
     s_cred_mutex = NULL;
     if (mtx != NULL)
@@ -240,13 +241,14 @@ bool app_cred_verify_passcode(const char *candidate)
         return false;
     }
     cred_lock();
+    bool stored_valid = app_cred_is_valid_passcode(s_passcode);
     uint8_t diff = 0U;
     for (size_t i = 0; i < LOCK_PASSCODE_LEN; i++)
     {
         diff |= (uint8_t)(candidate[i] ^ s_passcode[i]);
     }
     cred_unlock();
-    return (diff == 0U);
+    return stored_valid && (diff == 0U);
 }
 
 esp_err_t app_cred_get_passcode(char *out_buf, size_t buf_size)
@@ -439,37 +441,6 @@ bool app_cred_delete_card(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_er
     cred_lock();
     bool deleted = delete_card_locked(uid, uid_len, out_err);
     cred_unlock();
-    return deleted;
-}
-
-bool app_cred_delete_card_legacy_u64(uint64_t legacy_id, esp_err_t *out_err)
-{
-    bool deleted = false;
-
-    cred_lock();
-    int match_idx = -1;
-    for (uint8_t i = 0; i < s_card_count; i++)
-    {
-        if (record_to_legacy_u64(&s_cards[i]) == legacy_id)
-        {
-            match_idx = (int)i;
-            break;
-        }
-    }
-    if (match_idx < 0)
-    {
-        if (out_err != NULL)
-        {
-            *out_err = ESP_ERR_NOT_FOUND;
-        }
-    }
-    else
-    {
-        app_card_record_t matched = s_cards[match_idx];
-        deleted = delete_card_locked(matched.uid, matched.uid_len, out_err);
-    }
-    cred_unlock();
-
     return deleted;
 }
 

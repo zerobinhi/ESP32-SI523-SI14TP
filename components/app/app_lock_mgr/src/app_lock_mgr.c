@@ -6,6 +6,7 @@
 #include "app_lock_mgr.h"
 #include "app_credentials.h"
 #include "app_ui.h"
+#include "bsp_board.h"
 #include "drv_battery.h"
 #include "drv_buzzer.h"
 #include "drv_lock.h"
@@ -41,15 +42,6 @@ static bool s_card_enroll_active = false;
 
 static app_lock_net_cb_t s_net_cb = NULL;
 static void *s_net_ctx = NULL;
-
-static void secure_zero(void *ptr, size_t len)
-{
-    volatile uint8_t *p = (volatile uint8_t *)ptr;
-    while (len-- > 0U)
-    {
-        *p++ = 0U;
-    }
-}
 
 static void mgr_lock(void)
 {
@@ -148,7 +140,12 @@ static esp_err_t execute_unlock_feedback(app_ui_auth_src_t src, bool ok, int16_t
     if (ok)
     {
         ESP_LOGI(TAG, "%s verified -> unlocking door (%ums)", auth_src_name(src), LOCK_UNLOCK_HOLD_MS);
-        esp_err_t lock_err = drv_lock_unlock(LOCK_UNLOCK_HOLD_MS);
+        esp_err_t lock_err = svc_power_critical_op_enter();
+        if (lock_err == ESP_OK)
+        {
+            lock_err = drv_lock_unlock(LOCK_UNLOCK_HOLD_MS);
+            svc_power_critical_op_exit();
+        }
         if (lock_err != ESP_OK)
         {
             ESP_LOGE(TAG, "Lock actuator open failed (%s)", esp_err_to_name(lock_err));
@@ -167,12 +164,17 @@ static esp_err_t execute_unlock_feedback(app_ui_auth_src_t src, bool ok, int16_t
     return ESP_OK;
 }
 
+static void clear_pin_buffer_locked(void)
+{
+    s_pin_len = 0U;
+    s_pin_last_ms = 0;
+    bsp_board_secure_zero(s_pin_buf, sizeof(s_pin_buf));
+}
+
 static void reset_pin_buffer(void)
 {
     mgr_lock();
-    s_pin_len = 0U;
-    s_pin_last_ms = 0;
-    secure_zero(s_pin_buf, sizeof(s_pin_buf));
+    clear_pin_buffer_locked();
     mgr_unlock();
 }
 
@@ -266,8 +268,7 @@ static void on_keypad_key(char key, void *ctx)
         mgr_lock();
         if (s_pin_len > 0U && (now_ms - s_pin_last_ms) >= (int64_t)LOCK_PIN_INPUT_TIMEOUT_MS)
         {
-            s_pin_len = 0U;
-            secure_zero(s_pin_buf, sizeof(s_pin_buf));
+            clear_pin_buffer_locked();
         }
         if (s_pin_len < LOCK_PASSCODE_LEN)
         {
@@ -290,23 +291,20 @@ static void on_keypad_key(char key, void *ctx)
         mgr_lock();
         if (s_pin_len > 0U && (now_ms - s_pin_last_ms) >= (int64_t)LOCK_PIN_INPUT_TIMEOUT_MS)
         {
-            s_pin_len = 0U;
-            secure_zero(s_pin_buf, sizeof(s_pin_buf));
+            clear_pin_buffer_locked();
         }
         prev_len = s_pin_len;
         if (s_pin_len == LOCK_PASSCODE_LEN)
         {
             memcpy(submitted, s_pin_buf, sizeof(submitted));
         }
-        s_pin_len = 0U;
-        s_pin_last_ms = 0;
-        secure_zero(s_pin_buf, sizeof(s_pin_buf));
+        clear_pin_buffer_locked();
         mgr_unlock();
 
         if (prev_len == LOCK_PASSCODE_LEN)
         {
             bool matched = app_cred_verify_passcode(submitted);
-            secure_zero(submitted, sizeof(submitted));
+            bsp_board_secure_zero(submitted, sizeof(submitted));
             (void)execute_unlock_feedback(APP_UI_AUTH_PASSWORD, matched, -1);
         }
         else
@@ -425,6 +423,15 @@ static void on_zw111_event(const drv_zw111_event_t *evt, void *ctx)
         (void)drv_buzzer_play(DRV_BUZZER_PATTERN_KEY_TAP);
         app_ui_show_enroll_state(APP_UI_ENROLL_FINGER, APP_UI_ENROLL_STEP,
                                  evt->enroll.step, evt->enroll.total_steps, evt->enroll.finger_id);
+        if (s_net_cb != NULL)
+        {
+            app_lock_net_evt_t net_evt = {
+                .type = APP_LOCK_NET_EVT_ENROLL_PROGRESS,
+                .enroll_step = evt->enroll.step,
+                .enroll_total_steps = evt->enroll.total_steps,
+            };
+            s_net_cb(&net_evt, s_net_ctx);
+        }
         break;
 
     case DRV_ZW111_EVT_ENROLL_DONE:
@@ -510,6 +517,7 @@ static void pwr_ui_post_wake(bool triggered, void *ctx)
     (void)triggered;
     (void)ctx;
     reset_star_tap_counter();
+    drv_battery_request_sample();
     app_ui_wake_up();
 }
 
@@ -558,6 +566,11 @@ static esp_err_t pwr_zw111_pre_sleep(void *ctx)
         for (uint8_t i = 0; i < LOCK_MGR_ZW_SLEEP_WAIT_STEPS && drv_zw111_is_active(); i++)
         {
             vTaskDelay(pdMS_TO_TICKS(LOCK_MGR_ZW_SLEEP_WAIT_STEP_MS));
+        }
+        if (drv_zw111_is_active())
+        {
+            ESP_LOGW(TAG, "ZW111 sleep handshake timed out, forcing power-off before Light Sleep");
+            drv_zw111_power_off_now();
         }
     }
     return ESP_OK;
@@ -761,21 +774,6 @@ esp_err_t app_lock_mgr_delete_card(const uint8_t *uid, uint8_t uid_len)
 {
     esp_err_t err = ESP_OK;
     bool deleted = app_cred_delete_card(uid, uid_len, &err);
-    (void)drv_buzzer_play(deleted ? DRV_BUZZER_PATTERN_KEY_TAP : DRV_BUZZER_PATTERN_ERROR_SHORT);
-    app_ui_show_manage_result(APP_UI_MANAGE_DEL_CARD, deleted, -1);
-    emit_net_op("card_deleted", deleted);
-    if (deleted)
-    {
-        emit_net_sync(APP_LOCK_NET_EVT_CARD_LIST);
-        return ESP_OK;
-    }
-    return (err == ESP_OK) ? ESP_FAIL : err;
-}
-
-esp_err_t app_lock_mgr_delete_card_legacy(uint64_t legacy_id)
-{
-    esp_err_t err = ESP_OK;
-    bool deleted = app_cred_delete_card_legacy_u64(legacy_id, &err);
     (void)drv_buzzer_play(deleted ? DRV_BUZZER_PATTERN_KEY_TAP : DRV_BUZZER_PATTERN_ERROR_SHORT);
     app_ui_show_manage_result(APP_UI_MANAGE_DEL_CARD, deleted, -1);
     emit_net_op("card_deleted", deleted);

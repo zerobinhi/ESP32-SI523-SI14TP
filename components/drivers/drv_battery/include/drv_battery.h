@@ -56,6 +56,9 @@ int drv_battery_get_mv(void);
 /** @brief Return latest classified battery charge tier. */
 drv_battery_level_t drv_battery_get_level(void);
 
+/** @brief Wake battery sampling task immediately (e.g. after Light Sleep wakeup). */
+void drv_battery_request_sample(void);
+
 #ifdef __cplusplus
 }
 #endif

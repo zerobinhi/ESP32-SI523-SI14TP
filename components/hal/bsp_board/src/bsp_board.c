@@ -239,3 +239,16 @@ void bsp_board_gpio_sleep_hold_all(bool hold)
         xSemaphoreGive(s_bsp_mutex);
     }
 }
+
+void bsp_board_secure_zero(void *ptr, size_t len)
+{
+    if (ptr == NULL)
+    {
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0U)
+    {
+        *p++ = 0U;
+    }
+}

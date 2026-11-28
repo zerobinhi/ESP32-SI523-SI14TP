@@ -34,6 +34,7 @@ static const char *TAG = "drv_si14tp";
 
 /* Low-sensitivity anti-crosstalk threshold nibble (HL=0, M=111) matching Si14TCH_Init */
 #define SI14_SENS_DEFAULT            0x77U
+#define SI14_CTRL_ACTIVE_MODE        0x03U
 #define SI14_CTRL_SOFT_RESET_AUTO    0x0FU
 #define SI14_CTRL_AUTO_SLEEP_ENABLE  0x07U
 #define SI14_CFIG_DEFAULT            0x1BU
@@ -54,6 +55,7 @@ static const char *TAG = "drv_si14tp";
 #define SI14_KEY_CHAN_COUNT          14U
 #define SI14_KEY_MAP_COUNT           15U
 #define SI14_TASK_STOP_WAIT_MS       500U
+#define SI14_I2C_REINIT_FAIL_LIMIT   3U
 
 static SemaphoreHandle_t s_irq_sem = NULL;
 static SemaphoreHandle_t s_done_sem = NULL;
@@ -148,10 +150,10 @@ static esp_err_t configure_chip_registers(void)
     }
     esp_rom_delay_us(SI14_IIC_EN_SETTLE_US);
 
-    /* Official Si14TCH init sequence: reset, enable auto-sleep, apply sensitivity & hold masks */
+    /* Keep sleep disabled while applying all channel & sensitivity registers, then enable auto-sleep */
     ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CTRL, SI14_CTRL_SOFT_RESET_AUTO), disable_i2c, TAG, "CTRL reset failed");
     vTaskDelay(pdMS_TO_TICKS(SI14_RESET_SETTLE_MS));
-    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CTRL, SI14_CTRL_AUTO_SLEEP_ENABLE), disable_i2c, TAG, "CTRL mode failed");
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CTRL, SI14_CTRL_ACTIVE_MODE), disable_i2c, TAG, "CTRL active mode failed");
     vTaskDelay(pdMS_TO_TICKS(SI14_RESET_SETTLE_MS));
 
     for (uint8_t reg = SI14_REG_SENSE1; reg <= SI14_REG_SENSE6; reg++)
@@ -168,6 +170,7 @@ static esp_err_t configure_chip_registers(void)
     ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST1, SI14_REFRST_NORMAL), disable_i2c, TAG, "REFRST1 failed");
     ESP_GOTO_ON_ERROR(write_reg(SI14_REG_REFRST2, SI14_REFRST_NORMAL), disable_i2c, TAG, "REFRST2 failed");
 
+    ESP_GOTO_ON_ERROR(write_reg(SI14_REG_CTRL, SI14_CTRL_AUTO_SLEEP_ENABLE), disable_i2c, TAG, "CTRL sleep mode failed");
     vTaskDelay(pdMS_TO_TICKS(SI14_INIT_SETTLE_MS));
 
 disable_i2c:
@@ -175,9 +178,10 @@ disable_i2c:
     return ret;
 }
 
-static int scan_active_channel(void)
+static esp_err_t scan_active_channel(int *out_key)
 {
     uint8_t buf[SI14_OUTPUT_BYTES] = {0};
+    *out_key = 0;
 
     (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, false);
     /* Wait briefly after waking I2C interface to avoid reading stale output latch */
@@ -185,14 +189,25 @@ static int scan_active_channel(void)
 
     /* Datasheet Sec 11.8.2: auto-increment reads OUT1..OUT4 (0x10..0x13) in one burst */
     esp_err_t rd_err = read_regs(SI14_REG_OUT1, buf, sizeof(buf));
+    if (rd_err != ESP_OK)
+    {
+        /* Re-toggle IIC_EN once in case the wakeup edge raced a shared-bus transaction */
+        (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, true);
+        esp_rom_delay_us(SI14_IIC_EN_SETTLE_US);
+        (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, false);
+        esp_rom_delay_us(SI14_IIC_WAKE_SETTLE_US);
+        rd_err = read_regs(SI14_REG_OUT1, buf, sizeof(buf));
+    }
 
     (void)bsp_board_gpio_set(LOCK_SI14TP_IIC_EN_PIN, true);
     if (rd_err != ESP_OK)
     {
-        return 0;
+        return rd_err;
     }
 
-    /* Output registers pack 4 channels per byte x 2 bits; 0x03 denotes active touch */
+    /* Reject multi-pad/palm touches across mapped channels; only report clean single-key presses */
+    int first_key = 0;
+    uint8_t active_cnt = 0U;
     for (uint8_t i = 0; i < SI14_OUTPUT_BYTES; i++)
     {
         for (uint8_t j = 0; j < 4U; j++)
@@ -200,16 +215,28 @@ static int scan_active_channel(void)
             int key = (int)i * 4 + (int)j + 1;
             if (key > (int)SI14_KEY_CHAN_COUNT)
             {
-                return 0;
+                break;
             }
             if (((buf[i] >> (j * 2U)) & SI14_TOUCH_ACTIVE_BITS) == SI14_TOUCH_ACTIVE_BITS &&
                 k_chan_key_map[key] != 0)
             {
-                return key;
+                if (active_cnt == 0U)
+                {
+                    first_key = key;
+                }
+                active_cnt++;
             }
         }
     }
-    return 0;
+    if (active_cnt == 1U)
+    {
+        *out_key = first_key;
+    }
+    else if (active_cnt > 1U)
+    {
+        ESP_LOGD(TAG, "Ignoring multi-channel touch (%u active pads)", active_cnt);
+    }
+    return ESP_OK;
 }
 
 static void si14tp_task(void *arg)
@@ -217,6 +244,7 @@ static void si14tp_task(void *arg)
     (void)arg;
     int last_key_idx = 0;
     int64_t last_key_us = 0;
+    uint8_t i2c_fail_cnt = 0U;
     esp_err_t err = gpio_intr_enable(LOCK_SI14TP_INT_PIN);
     if (err != ESP_OK)
     {
@@ -234,7 +262,20 @@ static void si14tp_task(void *arg)
             break;
         }
 
-        int key_idx = scan_active_channel();
+        int key_idx = 0;
+        if (scan_active_channel(&key_idx) != ESP_OK)
+        {
+            i2c_fail_cnt++;
+            if (i2c_fail_cnt >= SI14_I2C_REINIT_FAIL_LIMIT)
+            {
+                ESP_LOGW(TAG, "Repeated Si14TP I2C failures (%u), reconfiguring registers", i2c_fail_cnt);
+                (void)configure_chip_registers();
+                i2c_fail_cnt = 0U;
+            }
+            continue;
+        }
+        i2c_fail_cnt = 0U;
+
         if (key_idx <= 0 || key_idx >= (int)SI14_KEY_MAP_COUNT)
         {
             continue;

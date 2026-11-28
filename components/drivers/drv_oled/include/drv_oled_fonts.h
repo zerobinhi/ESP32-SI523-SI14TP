@@ -18,8 +18,6 @@ extern "C" {
 
 extern const uint8_t k_oled_font_1206[95][12];
 extern const uint8_t k_oled_font_1608[95][16];
-extern const uint8_t k_oled_font_1612[95][36];
-extern const uint8_t k_oled_font_3216[95][64];
 
 /**
  * @brief 16x16 UTF-8 glyph lookup string paired 1:1 with k_oled_hz_glyphs[].

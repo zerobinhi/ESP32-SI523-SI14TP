@@ -37,7 +37,8 @@ typedef enum
 /**
  * @brief Initialize credential mutex and load passcode and RFID card table from NVS.
  *
- * @return esp_err_t ESP_OK on success, or ESP_ERR_NO_MEM on mutex allocation failure.
+ * @return esp_err_t ESP_OK on success, ESP_ERR_INVALID_STATE for an invalid stored
+ * passcode, ESP_ERR_NO_MEM on mutex allocation failure, or an NVS error.
  */
 esp_err_t app_cred_init(void);
 
@@ -106,11 +107,6 @@ app_cred_add_res_t app_cred_add_card(const uint8_t *uid, uint8_t uid_len);
  * @return true if removed and saved; false if not found or NVS commit failed.
  */
 bool app_cred_delete_card(const uint8_t *uid, uint8_t uid_len, esp_err_t *out_err);
-
-/**
- * @brief Remove a registered card matching legacy uint64 big-endian decimal ID fallback.
- */
-bool app_cred_delete_card_legacy_u64(uint64_t legacy_id, esp_err_t *out_err);
 
 /**
  * @brief Remove all authorized RFID cards from RAM and NVS.

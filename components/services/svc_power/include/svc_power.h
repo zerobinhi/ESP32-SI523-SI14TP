@@ -89,6 +89,16 @@ esp_err_t svc_power_request_sleep_now(void);
  */
 bool svc_power_is_manual_sleep(void);
 
+/**
+ * @brief Serialize a short critical operation (e.g. door unlock) with Light Sleep entry.
+ */
+esp_err_t svc_power_critical_op_enter(void);
+
+/**
+ * @brief Release a critical operation lock acquired by svc_power_critical_op_enter().
+ */
+void svc_power_critical_op_exit(void);
+
 #ifdef __cplusplus
 }
 #endif

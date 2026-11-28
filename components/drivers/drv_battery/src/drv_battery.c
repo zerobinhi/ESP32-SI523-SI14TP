@@ -210,7 +210,7 @@ static void battery_task(void *arg)
 
         if (s_running)
         {
-            vTaskDelay(pdMS_TO_TICKS(LOCK_BAT_POLL_INTERVAL_MS));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LOCK_BAT_POLL_INTERVAL_MS));
         }
     }
 
@@ -266,6 +266,7 @@ esp_err_t drv_battery_deinit(void)
     TaskHandle_t t = s_bat_task;
     if (t != NULL)
     {
+        xTaskNotifyGive(t);
         (void)xTaskAbortDelay(t);
         if (s_done_sem != NULL &&
             xSemaphoreTake(s_done_sem, pdMS_TO_TICKS(DRV_BAT_STOP_WAIT_MS)) != pdTRUE &&
@@ -296,4 +297,13 @@ int drv_battery_get_mv(void)
 drv_battery_level_t drv_battery_get_level(void)
 {
     return s_battery_level;
+}
+
+void drv_battery_request_sample(void)
+{
+    TaskHandle_t t = s_bat_task;
+    if (s_running && t != NULL)
+    {
+        xTaskNotifyGive(t);
+    }
 }

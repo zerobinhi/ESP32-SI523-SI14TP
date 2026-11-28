@@ -195,7 +195,7 @@
 #define LOCK_WS_RECV_BUFFER_SIZE      512U
 #define LOCK_WS_MAX_CLIENTS           5U
 #define LOCK_HTTP_STREAM_CHUNK_SIZE   1024U
-#define LOCK_HTTP_MAX_SOCKETS         13U
+#define LOCK_HTTP_MAX_SOCKETS         10U
 
 /* ---------------- NVS Namespaces & Keys ---------------- */
 #define LOCK_NVS_NS_AUTH              "lock_auth"

@@ -4,6 +4,7 @@
  */
 
 #include "net_wifi.h"
+#include "bsp_board.h"
 #include "lock_config.h"
 #include "net_dns.h"
 #include "svc_power.h"
@@ -36,14 +37,12 @@ typedef struct
 } net_ap_store_t;
 
 static char s_ap_ssid[LOCK_AP_SSID_BUF_LEN] = {0};
-static char s_ap_pass[LOCK_AP_PASS_BUF_LEN] = {0};
 static char s_ap_ip[LOCK_IPV4_STR_LEN] = "192.168.4.1";
 static portMUX_TYPE s_sta_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t s_sta_count = 0U;
 
 static SemaphoreHandle_t s_cfg_mutex = NULL;
 static esp_event_handler_instance_t s_evt_inst = NULL;
-static net_dns_handle_t s_dns_handle = NULL;
 static bool s_wifi_initialized = false;
 static bool s_ap_running = false;
 
@@ -66,15 +65,6 @@ static void cfg_unlock(void)
     }
 }
 
-static void secure_zero(void *ptr, size_t len)
-{
-    volatile uint8_t *p = (volatile uint8_t *)ptr;
-    while (len-- > 0U)
-    {
-        *p++ = 0U;
-    }
-}
-
 static esp_err_t persist_ap_store(const char *ssid, const char *password)
 {
     net_ap_store_t store = {
@@ -85,34 +75,8 @@ static esp_err_t persist_ap_store(const char *ssid, const char *password)
     strncpy(store.password, password, LOCK_AP_PASS_BUF_LEN - 1U);
 
     esp_err_t ret = svc_storage_set_blob(NULL, LOCK_NVS_NS_NET, LOCK_NVS_KEY_AP_CFG, &store, sizeof(store));
-    secure_zero(&store, sizeof(store));
+    bsp_board_secure_zero(&store, sizeof(store));
     return ret;
-}
-
-bool net_wifi_is_valid_token(const char *str, size_t min_len, size_t max_len)
-{
-    if (str == NULL)
-    {
-        return false;
-    }
-    size_t len = strlen(str);
-    if (len < min_len || len > max_len)
-    {
-        return false;
-    }
-    for (size_t i = 0; i < len; i++)
-    {
-        char c = str[i];
-        bool ok = (c >= '0' && c <= '9') ||
-                  (c >= 'A' && c <= 'Z') ||
-                  (c >= 'a' && c <= 'z') ||
-                  (c == '_') || (c == '-');
-        if (!ok)
-        {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool net_wifi_is_valid_ssid(const char *ssid)
@@ -164,6 +128,19 @@ bool net_wifi_is_valid_password(const char *password)
     return true;
 }
 
+static void clear_sta_count_and_notify(void)
+{
+    portENTER_CRITICAL(&s_sta_lock);
+    uint8_t prev_cnt = s_sta_count;
+    s_sta_count = 0U;
+    portEXIT_CRITICAL(&s_sta_lock);
+
+    if (prev_cnt > 0U && s_sta_cb != NULL)
+    {
+        s_sta_cb(0U, s_sta_ctx);
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
@@ -207,6 +184,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             s_sta_cb(cur_cnt, s_sta_ctx);
         }
     }
+    else if (event_id == WIFI_EVENT_AP_STOP)
+    {
+        clear_sta_count_and_notify();
+    }
 }
 
 uint8_t net_wifi_get_sta_count(void)
@@ -247,8 +228,6 @@ esp_err_t net_wifi_save_ap_config(const char *ssid, const char *password)
     cfg_lock();
     strncpy(s_ap_ssid, ssid, LOCK_AP_SSID_BUF_LEN - 1U);
     s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
-    strncpy(s_ap_pass, password, LOCK_AP_PASS_BUF_LEN - 1U);
-    s_ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
     cfg_unlock();
     return ESP_OK;
 }
@@ -264,23 +243,6 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
         ESP_RETURN_ON_FALSE(s_cfg_mutex != NULL, ESP_ERR_NO_MEM, TAG, "Wi-Fi mutex alloc failed");
     }
 
-    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "esp_netif_init failed");
-    esp_err_t loop_err = esp_event_loop_create_default();
-    if (loop_err != ESP_OK && loop_err != ESP_ERR_INVALID_STATE)
-    {
-        ESP_LOGE(TAG, "Event loop creation failed (%s)", esp_err_to_name(loop_err));
-        return loop_err;
-    }
-
-    esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
-    ESP_RETURN_ON_FALSE(ap_netif != NULL, ESP_FAIL, TAG, "Create default Wi-Fi AP netif failed");
-
-    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_RETURN_ON_ERROR(esp_wifi_init(&init_cfg), TAG, "esp_wifi_init failed");
-    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                                            &wifi_event_handler, NULL, &s_evt_inst),
-                        TAG, "Register Wi-Fi handler failed");
-
     net_ap_store_t store = {0};
     size_t store_len = sizeof(store);
     esp_err_t store_err = svc_storage_get_blob(NULL, LOCK_NVS_NS_NET, LOCK_NVS_KEY_AP_CFG,
@@ -288,29 +250,52 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
     store.ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
     store.password[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
 
-    if (store_err == ESP_OK &&
-        store_len == sizeof(store) &&
-        store.magic == NET_WIFI_AP_STORE_MAGIC &&
-        store.version == NET_WIFI_AP_STORE_VERSION &&
-        net_wifi_is_valid_ssid(store.ssid) &&
-        net_wifi_is_valid_password(store.password))
+    char ap_pass[LOCK_AP_PASS_BUF_LEN] = {0};
+    if (store_err == ESP_ERR_NVS_NOT_FOUND)
     {
+        cfg_lock();
+        strncpy(s_ap_ssid, LOCK_DEFAULT_AP_SSID, LOCK_AP_SSID_BUF_LEN - 1U);
+        s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
+        cfg_unlock();
+        strncpy(ap_pass, LOCK_DEFAULT_AP_PASS, LOCK_AP_PASS_BUF_LEN - 1U);
+        ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
+        esp_err_t persist_err = persist_ap_store(LOCK_DEFAULT_AP_SSID, ap_pass);
+        if (persist_err != ESP_OK)
+        {
+            bsp_board_secure_zero(ap_pass, sizeof(ap_pass));
+            bsp_board_secure_zero(&store, sizeof(store));
+            ESP_LOGE(TAG, "Persist default SoftAP config failed (%s)", esp_err_to_name(persist_err));
+            return persist_err;
+        }
+        ESP_LOGW(TAG, "SoftAP config not found in NVS, persisted defaults (SSID=%s)", LOCK_DEFAULT_AP_SSID);
+    }
+    else if (store_err != ESP_OK)
+    {
+        bsp_board_secure_zero(&store, sizeof(store));
+        ESP_LOGE(TAG, "SoftAP config read failed (%s)", esp_err_to_name(store_err));
+        return store_err;
+    }
+    else if (store_len == sizeof(store) &&
+             store.magic == NET_WIFI_AP_STORE_MAGIC &&
+             store.version == NET_WIFI_AP_STORE_VERSION &&
+             net_wifi_is_valid_ssid(store.ssid) &&
+             net_wifi_is_valid_password(store.password))
+    {
+        cfg_lock();
         strncpy(s_ap_ssid, store.ssid, LOCK_AP_SSID_BUF_LEN - 1U);
         s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
-        strncpy(s_ap_pass, store.password, LOCK_AP_PASS_BUF_LEN - 1U);
-        s_ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
-        ESP_LOGI(TAG, "Loaded SoftAP config from NVS (SSID=%s)", s_ap_ssid);
+        cfg_unlock();
+        strncpy(ap_pass, store.password, LOCK_AP_PASS_BUF_LEN - 1U);
+        ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
+        ESP_LOGI(TAG, "Loaded SoftAP config from NVS (SSID=%s)", store.ssid);
     }
     else
     {
-        strncpy(s_ap_ssid, LOCK_DEFAULT_AP_SSID, LOCK_AP_SSID_BUF_LEN - 1U);
-        s_ap_ssid[LOCK_AP_SSID_BUF_LEN - 1U] = '\0';
-        strncpy(s_ap_pass, LOCK_DEFAULT_AP_PASS, LOCK_AP_PASS_BUF_LEN - 1U);
-        s_ap_pass[LOCK_AP_PASS_BUF_LEN - 1U] = '\0';
-        (void)persist_ap_store(s_ap_ssid, s_ap_pass);
-        ESP_LOGW(TAG, "SoftAP config missing or invalid (%s), applied defaults", esp_err_to_name(store_err));
+        bsp_board_secure_zero(&store, sizeof(store));
+        ESP_LOGE(TAG, "Stored SoftAP config is invalid or corrupted");
+        return ESP_ERR_INVALID_STATE;
     }
-    secure_zero(&store, sizeof(store));
+    bsp_board_secure_zero(&store, sizeof(store));
 
     wifi_config_t wifi_cfg = {
         .ap = {
@@ -321,12 +306,43 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
         },
     };
     memcpy(wifi_cfg.ap.ssid, s_ap_ssid, strlen(s_ap_ssid));
-    memcpy(wifi_cfg.ap.password, s_ap_pass, strlen(s_ap_pass));
+    memcpy(wifi_cfg.ap.password, ap_pass, strlen(ap_pass));
+    bsp_board_secure_zero(ap_pass, sizeof(ap_pass));
 
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), TAG, "esp_wifi_set_mode failed");
-    esp_err_t cfg_ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg);
-    secure_zero(wifi_cfg.ap.password, sizeof(wifi_cfg.ap.password));
-    ESP_RETURN_ON_ERROR(cfg_ret, TAG, "esp_wifi_set_config failed");
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "esp_netif_init failed");
+    esp_err_t loop_err = esp_event_loop_create_default();
+    if (loop_err != ESP_OK && loop_err != ESP_ERR_INVALID_STATE)
+    {
+        bsp_board_secure_zero(wifi_cfg.ap.password, sizeof(wifi_cfg.ap.password));
+        ESP_LOGE(TAG, "Event loop creation failed (%s)", esp_err_to_name(loop_err));
+        return loop_err;
+    }
+
+    esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
+    if (ap_netif == NULL)
+    {
+        bsp_board_secure_zero(wifi_cfg.ap.password, sizeof(wifi_cfg.ap.password));
+        ESP_LOGE(TAG, "Create default Wi-Fi AP netif failed");
+        return ESP_FAIL;
+    }
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t init_ret = esp_wifi_init(&init_cfg);
+    if (init_ret == ESP_OK)
+    {
+        init_ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                       &wifi_event_handler, NULL, &s_evt_inst);
+    }
+    if (init_ret == ESP_OK)
+    {
+        init_ret = esp_wifi_set_mode(WIFI_MODE_AP);
+    }
+    if (init_ret == ESP_OK)
+    {
+        init_ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg);
+    }
+    bsp_board_secure_zero(wifi_cfg.ap.password, sizeof(wifi_cfg.ap.password));
+    ESP_RETURN_ON_ERROR(init_ret, TAG, "SoftAP setup failed");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "esp_wifi_start failed");
     cfg_lock();
     s_wifi_initialized = true;
@@ -356,8 +372,7 @@ esp_err_t net_wifi_init_softap(net_wifi_sta_cb_t cb, void *user_ctx)
     }
 
     net_dns_config_t dns_cfg = NET_DNS_CONFIG_SINGLE("*", "WIFI_AP_DEF");
-    s_dns_handle = net_dns_start(&dns_cfg);
-    if (s_dns_handle == NULL)
+    if (net_dns_start(&dns_cfg) == NULL)
     {
         ESP_LOGW(TAG, "Captive DNS failed to start; manual IP navigation remains available");
     }
@@ -385,6 +400,7 @@ esp_err_t net_wifi_suspend_ap(void)
         cfg_lock();
         s_ap_running = false;
         cfg_unlock();
+        clear_sta_count_and_notify();
         if (err == ESP_OK)
         {
             ESP_LOGI(TAG, "SoftAP suspended for light sleep");

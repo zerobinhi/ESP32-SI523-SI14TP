@@ -115,16 +115,6 @@ static uint8_t ascii_glyph_metrics(char chr, uint8_t size, const uint8_t **out_f
         *out_w = 8;
         *out_h = 16;
         return 16;
-    case 24:
-        *out_font = k_oled_font_1612[idx];
-        *out_w = 12;
-        *out_h = 16;
-        return 16;
-    case 32:
-        *out_font = k_oled_font_3216[idx];
-        *out_w = 16;
-        *out_h = 32;
-        return 32;
     default:
         *out_font = NULL;
         *out_w = 0;
@@ -861,25 +851,17 @@ esp_err_t drv_oled_set_contrast(uint8_t contrast)
     return ret;
 }
 
-esp_err_t drv_oled_invert(bool invert)
-{
-    uint8_t cmd = invert ? 0xA7 : 0xA6;
-    oled_lock();
-    esp_err_t ret = oled_write_bytes(DRV_OLED_CTRL_CMD, &cmd, 1);
-    oled_unlock();
-    return ret;
-}
-
-esp_err_t drv_oled_fade_out(uint32_t duration_ms)
+static uint32_t calc_fade_step_ms(uint32_t duration_ms)
 {
     uint32_t step_ms = (duration_ms >= DRV_OLED_FADE_STEPS)
                            ? (duration_ms / DRV_OLED_FADE_STEPS)
                            : DRV_OLED_FADE_MIN_STEP_MS;
-    if (step_ms < DRV_OLED_FADE_MIN_STEP_MS)
-    {
-        step_ms = DRV_OLED_FADE_MIN_STEP_MS;
-    }
+    return (step_ms < DRV_OLED_FADE_MIN_STEP_MS) ? DRV_OLED_FADE_MIN_STEP_MS : step_ms;
+}
 
+esp_err_t drv_oled_fade_out(uint32_t duration_ms)
+{
+    uint32_t step_ms = calc_fade_step_ms(duration_ms);
     for (uint8_t i = DRV_OLED_FADE_STEPS; i > 0; i--)
     {
         uint8_t c = (uint8_t)((uint16_t)DRV_OLED_DEFAULT_CONTRAST * (i - 1) / DRV_OLED_FADE_STEPS);
@@ -891,14 +873,7 @@ esp_err_t drv_oled_fade_out(uint32_t duration_ms)
 
 esp_err_t drv_oled_fade_in(uint8_t target_contrast, uint32_t duration_ms)
 {
-    uint32_t step_ms = (duration_ms >= DRV_OLED_FADE_STEPS)
-                           ? (duration_ms / DRV_OLED_FADE_STEPS)
-                           : DRV_OLED_FADE_MIN_STEP_MS;
-    if (step_ms < DRV_OLED_FADE_MIN_STEP_MS)
-    {
-        step_ms = DRV_OLED_FADE_MIN_STEP_MS;
-    }
-
+    uint32_t step_ms = calc_fade_step_ms(duration_ms);
     (void)drv_oled_set_contrast(DRV_OLED_DIM_START_LEVEL);
     ESP_RETURN_ON_ERROR(drv_oled_set_display_on(true), TAG, "Display turn-on failed");
 

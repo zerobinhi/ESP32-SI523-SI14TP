@@ -80,6 +80,14 @@ esp_err_t bsp_board_gpio_set(gpio_num_t pin, bool level);
  */
 void bsp_board_gpio_sleep_hold_all(bool hold);
 
+/**
+ * @brief Scrub sensitive memory buffers so the compiler cannot elide zeroing.
+ *
+ * @param[in,out] ptr Buffer pointer (no-op if NULL)
+ * @param[in]     len Byte length to clear
+ */
+void bsp_board_secure_zero(void *ptr, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

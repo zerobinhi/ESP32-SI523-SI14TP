@@ -60,8 +60,6 @@ esp_err_t drv_oled_present_buffer(const uint8_t buf[DRV_OLED_PAGES][DRV_OLED_WID
 esp_err_t drv_oled_set_display_on(bool on);
 /** @brief Update hardware contrast register (0x00..0xFF). */
 esp_err_t drv_oled_set_contrast(uint8_t contrast);
-/** @brief Invert display pixels globally (true) or restore normal polarity (false). */
-esp_err_t drv_oled_invert(bool invert);
 /** @brief Smoothly fade contrast down to zero and turn display off. */
 esp_err_t drv_oled_fade_out(uint32_t duration_ms);
 /** @brief Turn display on at minimum contrast and smoothly fade up to target contrast. */

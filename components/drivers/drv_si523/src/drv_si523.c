@@ -11,6 +11,7 @@
 #include <esp_check.h>
 #include <esp_log.h>
 #include <esp_rom_sys.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -76,18 +77,17 @@ static const char *TAG = "drv_si523";
 #define SI523_CMD_SOFT_RESET    0x0FU
 #define SI523_CMD_ACD_ENTER     0xB0U
 
-/* ISO14443A Constants & Return Codes */
+/* ISO14443A Constants */
 #define SI523_PICC_REQ_IDL      0x26U
+#define SI523_PICC_HALT         0x50U
 #define SI523_PICC_ANTICOLL1    0x93U
 #define SI523_PICC_ANTICOLL2    0x95U
 #define SI523_PICC_ANTICOLL3    0x97U
 
-#define SI523_RF_OK             0U
-#define SI523_RF_NO_TAG         1U
-#define SI523_RF_ERR            2U
-
 #define SI523_MAX_RLEN               18U
 #define SI523_RX_GAIN_33DB           0x48U
+#define SI523_RX_GAIN_38DB           0x58U
+#define SI523_RX_GAIN_43DB           0x68U
 #define SI523_TX_CTRL_ANTENNA_MASK   0x03U
 #define SI523_COM_IRQ_CLEAR_ALL      0x7FU
 #define SI523_COM_IRQ_TIMER_BIT      0x01U
@@ -101,11 +101,9 @@ static const char *TAG = "drv_si523";
 #define SI523_CMD_POWERDOWN_BIT      0x10U
 #define SI523_CMD_RCV_OFF_BIT        0x20U
 #define SI523_RF_GAIN_MASK           0x70U
-#define SI523_RX_GAIN_38DB      0x58U
-#define SI523_RX_GAIN_43DB      0x68U
-#define SI523_RF_CFG_DEFAULT    0x68U
-#define SI523_COM_IEN_DEFAULT   0x80U
-#define SI523_DIV_IEN_DEFAULT   0xC0U
+#define SI523_RF_CFG_DEFAULT         0x68U
+#define SI523_COM_IEN_DEFAULT        0x80U
+#define SI523_DIV_IEN_DEFAULT        0xC0U
 
 /* Stable ACD configuration resisting Wi-Fi beacons & adjacent touch-panel capacitance */
 #define SI523_ACD_RCCFG1_DEFAULT      0x03U /* 400ms poll interval (balanced power & beacon immunity) */
@@ -122,16 +120,23 @@ static const char *TAG = "drv_si523";
 #define SI523_ACD_RETRY_DELTA_STEP    4U
 #define SI523_ACD_WDT_CNT_DEFAULT     0xFFU
 #define SI523_ACD_ARI_CFG_DEFAULT     0x00U
-#define SI523_ACD_ACC_CFG_DEFAULT     0x40U /* ACCEn=1 (!=0x55) with reserved bits [5:0]=0 (Table 7-33) */
+#define SI523_ACD_ACC_CFG_DEFAULT     0x40U /* ACCEn=1 (!=0x55) with reserved bits [5:0]=0 */
 #define SI523_ACD_ACC_CLEAR_VAL       0x55U
 #define SI523_ACD_RF_LOW_DET_DEFAULT  0x01U
-#define SI523_ACD_IRQ_EN_DEFAULT      0x00U /* 0F_O: keep OSCMon/RFLow/RFEx IRQs masked on IRQ pin (demo 0x00) */
-#define SI523_ACD_IRQ_FLAG_CLEAR      0x0BU /* 0F_P: set3=0 clears OSCMonIrq|RFLowIrq|RFExIrq flags */
+#define SI523_ACD_IRQ_EN_DEFAULT      0x00U /* Mask OSCMon/RFLow/RFEx IRQs on IRQ pin */
+#define SI523_ACD_IRQ_FLAG_CLEAR      0x0BU /* Clear OSCMonIrq|RFLowIrq|RFExIrq flags */
 
-#define SI523_RAW_CMD_POLL_TICKS      6U
+#define SI523_RAW_CMD_TIMEOUT_US      35000LL
+#define SI523_FAST_POLL_SETTLE_US     1200U
+#define SI523_ANTENNA_SETTLE_US       1500U
+#define SI523_CARD_REPEAT_COOLDOWN_US 1200000LL
+#define SI523_CARD_REMOVAL_GRACE_US   2500000LL
 #define SI523_CRC_POLL_LIMIT          32U
 #define SI523_READ_RETRY_PER_IRQ      2U
 #define SI523_RECALIB_FAIL_THRESHOLD  3U
+#define SI523_RUNTIME_FAIL_LIMIT      3U
+#define SI523_RUNTIME_RETRY_MS        20U
+#define SI523_RUNTIME_BACKOFF_MS      200U
 #define SI523_GSN_NOMINAL             8U
 #define SI523_TASK_STOP_WAIT_MS       500U
 
@@ -152,6 +157,11 @@ static uint8_t s_acd_ref_val = 0x40U;
 static uint8_t s_acd_delta = SI523_ACD_DELTA_MIN_1X;
 static uint8_t s_noise_backoff = 0U;
 static uint8_t s_gsn_value = SI523_GSN_NOMINAL;
+static uint8_t s_last_rx_gain_idx = 0U;
+static uint8_t s_consec_fails = 0U;
+static uint8_t s_last_uid[DRV_SI523_UID_MAX_LEN] = {0};
+static uint8_t s_last_uid_len = 0U;
+static int64_t s_last_card_us = 0;
 
 static void IRAM_ATTR si523_isr_handler(void *arg)
 {
@@ -193,29 +203,18 @@ static esp_err_t read_reg_checked(uint8_t reg, uint8_t *out_val)
     return ESP_OK;
 }
 
-static uint8_t read_reg(uint8_t reg)
-{
-    uint8_t data = 0;
-    (void)read_reg_checked(reg, &data);
-    return data;
-}
-
-static void set_bit_mask(uint8_t reg, uint8_t mask)
+static esp_err_t set_bit_mask(uint8_t reg, uint8_t mask)
 {
     uint8_t tmp = 0;
-    if (read_reg_checked(reg, &tmp) == ESP_OK)
-    {
-        (void)write_reg(reg, (uint8_t)(tmp | mask));
-    }
+    ESP_RETURN_ON_ERROR(read_reg_checked(reg, &tmp), TAG, "Read before set bits failed");
+    return write_reg(reg, (uint8_t)(tmp | mask));
 }
 
-static void clear_bit_mask(uint8_t reg, uint8_t mask)
+static esp_err_t clear_bit_mask(uint8_t reg, uint8_t mask)
 {
     uint8_t tmp = 0;
-    if (read_reg_checked(reg, &tmp) == ESP_OK)
-    {
-        (void)write_reg(reg, (uint8_t)(tmp & (~mask)));
-    }
+    ESP_RETURN_ON_ERROR(read_reg_checked(reg, &tmp), TAG, "Read before clear bits failed");
+    return write_reg(reg, (uint8_t)(tmp & (uint8_t)(~mask)));
 }
 
 static void hard_reset(void)
@@ -226,57 +225,72 @@ static void hard_reset(void)
     vTaskDelay(1);
 }
 
-static bool probe_chip(void)
+static esp_err_t probe_chip(void)
 {
     uint8_t ver = 0;
-    if (read_reg_checked(SI523_REG_VERSION, &ver) != ESP_OK)
-    {
-        return false;
-    }
+    ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_VERSION, &ver), TAG, "Version probe failed");
     ESP_LOGI(TAG, "Si523 chip version=0x%02X", ver);
-    return (ver != 0x00U && ver != 0xFFU);
+    ESP_RETURN_ON_FALSE(ver != 0x00U && ver != 0xFFU, ESP_ERR_NOT_FOUND,
+                        TAG, "Invalid Si523 chip version");
+    return ESP_OK;
 }
 
-static void soft_reset(void)
+static esp_err_t soft_reset(void)
 {
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_SOFT_RESET);
-    for (uint8_t i = 0; i < 20; i++)
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_SOFT_RESET), TAG, "Soft reset failed");
+
+    bool power_down_cleared = false;
+    for (uint8_t i = 0; i < 20U; i++)
     {
-        if (!(read_reg(SI523_REG_COMMAND) & SI523_CMD_POWERDOWN_BIT))
+        uint8_t cmd_reg = 0;
+        ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_COMMAND, &cmd_reg), TAG, "Soft reset poll failed");
+        if ((cmd_reg & SI523_CMD_POWERDOWN_BIT) == 0U)
         {
+            power_down_cleared = true;
             break;
         }
         esp_rom_delay_us(500);
     }
+    ESP_RETURN_ON_FALSE(power_down_cleared, ESP_ERR_TIMEOUT, TAG, "Soft reset PowerDown clear timed out");
 
     /* Keep nominal conductance with bit7=1 for both TX margin and ACD soft power-down compliance */
     if (s_gsn_value < SI523_GSN_NOMINAL)
     {
         s_gsn_value = SI523_GSN_NOMINAL;
     }
-    (void)write_reg(SI523_REG_GS_N_ON, (uint8_t)((s_gsn_value << 4) | 0x08U));
-    (void)write_reg(SI523_REG_CW_GS_P, 0x20U);
-    (void)write_reg(SI523_REG_CONTROL, 0x10U);
-    (void)write_reg(SI523_REG_RX_THRESHOLD, (6U << 4) | 4U);
-    (void)write_reg(SI523_REG_RF_CFG, SI523_RF_CFG_DEFAULT);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_GS_N_ON, (uint8_t)((s_gsn_value << 4) | 0x08U)),
+                        TAG, "GS_N_ON config failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_CW_GS_P, 0x20U), TAG, "CW_GS_P config failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_CONTROL, 0x10U), TAG, "CONTROL config failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_RX_THRESHOLD, (6U << 4) | 4U),
+                        TAG, "RX_THRESHOLD config failed");
+    return write_reg(SI523_REG_RF_CFG, SI523_RF_CFG_DEFAULT);
 }
 
-static void antenna_on(void)
+static esp_err_t antenna_on_fast(void)
 {
-    set_bit_mask(SI523_REG_TX_CONTROL, SI523_TX_CTRL_ANTENNA_MASK);
-    vTaskDelay(1);
+    uint8_t tx_ctrl = 0;
+    ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_TX_CONTROL, &tx_ctrl), TAG, "TX_CONTROL read failed");
+    if ((tx_ctrl & SI523_TX_CTRL_ANTENNA_MASK) != SI523_TX_CTRL_ANTENNA_MASK)
+    {
+        ESP_RETURN_ON_ERROR(set_bit_mask(SI523_REG_TX_CONTROL, SI523_TX_CTRL_ANTENNA_MASK),
+                            TAG, "Antenna enable failed");
+        esp_rom_delay_us(SI523_ANTENNA_SETTLE_US);
+    }
+    return ESP_OK;
 }
 
-static void antenna_off(void)
+static esp_err_t antenna_off(void)
 {
-    clear_bit_mask(SI523_REG_TX_CONTROL, SI523_TX_CTRL_ANTENNA_MASK);
+    return clear_bit_mask(SI523_REG_TX_CONTROL, SI523_TX_CTRL_ANTENNA_MASK);
 }
 
-static void set_rx_gain(uint8_t gain)
+static esp_err_t set_rx_gain(uint8_t gain)
 {
-    uint8_t reg_val = read_reg(SI523_REG_RF_CFG);
+    uint8_t reg_val = 0;
+    ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_RF_CFG, &reg_val), TAG, "RX gain read failed");
     reg_val = (uint8_t)((reg_val & (uint8_t)(~SI523_RF_GAIN_MASK)) | (gain & SI523_RF_GAIN_MASK));
-    (void)write_reg(SI523_REG_RF_CFG, reg_val);
+    return write_reg(SI523_REG_RF_CFG, reg_val);
 }
 
 static esp_err_t calculate_crc(const uint8_t *in_buf, uint8_t data_len, uint8_t *out_buf)
@@ -289,43 +303,40 @@ static esp_err_t calculate_crc(const uint8_t *in_buf, uint8_t data_len, uint8_t 
     uint32_t timeout = SI523_CRC_POLL_LIMIT;
 
     /* DivIrqReg uses W1C clearing; write bit 0x04 directly instead of RMW */
-    (void)write_reg(SI523_REG_DIV_IRQ, SI523_DIV_IRQ_CRC_BIT);
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
-    (void)write_reg(SI523_REG_FIFO_LEVEL, SI523_FIFO_FLUSH_BIT);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_DIV_IRQ, SI523_DIV_IRQ_CRC_BIT), TAG, "CRC IRQ clear failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "CRC idle failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_FIFO_LEVEL, SI523_FIFO_FLUSH_BIT), TAG, "CRC FIFO flush failed");
 
     for (uint8_t i = 0; i < data_len; i++)
     {
-        (void)write_reg(SI523_REG_FIFO_DATA, in_buf[i]);
+        ESP_RETURN_ON_ERROR(write_reg(SI523_REG_FIFO_DATA, in_buf[i]), TAG, "CRC FIFO write failed");
     }
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_CALC_CRC);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_CALC_CRC), TAG, "CRC start failed");
 
     uint8_t irq_reg = 0;
     do
     {
-        irq_reg = read_reg(SI523_REG_DIV_IRQ);
+        ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_DIV_IRQ, &irq_reg), TAG, "CRC IRQ poll failed");
         timeout--;
     } while ((timeout != 0U) && ((irq_reg & SI523_DIV_IRQ_CRC_BIT) == 0U));
 
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "CRC stop failed");
     if ((irq_reg & SI523_DIV_IRQ_CRC_BIT) == 0U)
     {
         ESP_LOGW(TAG, "CRC calculation timed out");
         return ESP_ERR_TIMEOUT;
     }
 
-    out_buf[0] = read_reg(SI523_REG_CRC_RESULT_L);
-    out_buf[1] = read_reg(SI523_REG_CRC_RESULT_H);
-    return ESP_OK;
+    ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_CRC_RESULT_L, &out_buf[0]), TAG, "CRC low read failed");
+    return read_reg_checked(SI523_REG_CRC_RESULT_H, &out_buf[1]);
 }
 
-static uint8_t transceive_cmd(uint8_t cmd, const uint8_t *in_buf, uint8_t in_len,
-                       uint8_t *out_buf, uint32_t *out_bits)
+static esp_err_t transceive_cmd(uint8_t cmd, const uint8_t *in_buf, uint8_t in_len,
+                                uint8_t *out_buf, uint32_t *out_bits)
 {
-    uint8_t ret_status = SI523_RF_ERR;
     uint8_t irq_en = 0x00U;
     uint8_t wait_for = 0x00U;
     uint8_t reg_val = 0U;
-    uint32_t timeout = SI523_RAW_CMD_POLL_TICKS;
 
     *out_bits = 0;
 
@@ -341,148 +352,162 @@ static uint8_t transceive_cmd(uint8_t cmd, const uint8_t *in_buf, uint8_t in_len
     }
 
     /* ComIrqReg uses Set1=0 W1C clearing; clear all pending IRQ flags explicitly */
-    (void)write_reg(SI523_REG_COM_IRQ, SI523_COM_IRQ_CLEAR_ALL);
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COM_IRQ, SI523_COM_IRQ_CLEAR_ALL), TAG, "Transceive IRQ clear failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "Transceive idle failed");
     esp_rom_delay_us(50);
-    (void)write_reg(SI523_REG_FIFO_LEVEL, SI523_FIFO_FLUSH_BIT);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_FIFO_LEVEL, SI523_FIFO_FLUSH_BIT), TAG, "Transceive FIFO flush failed");
 
     for (uint8_t i = 0; i < in_len; i++)
     {
-        (void)write_reg(SI523_REG_FIFO_DATA, in_buf[i]);
+        ESP_RETURN_ON_ERROR(write_reg(SI523_REG_FIFO_DATA, in_buf[i]), TAG, "Transceive FIFO write failed");
     }
-    (void)write_reg(SI523_REG_COMMAND, cmd);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, cmd), TAG, "Transceive start failed");
 
     if (cmd == SI523_CMD_TRANSCEIVE)
     {
-        set_bit_mask(SI523_REG_BIT_FRAMING, SI523_BIT_FRAMING_START);
+        ESP_RETURN_ON_ERROR(set_bit_mask(SI523_REG_BIT_FRAMING, SI523_BIT_FRAMING_START),
+                            TAG, "Transceive start-bit set failed");
     }
 
-    /* Yield one tick per check so Si523's 25ms HW timer completes cleanly without starving OLED I2C */
-    bool i2c_err = false;
-    do
+    /* Most ISO14443A replies complete within ~1.2ms; sample early before yielding RTOS ticks */
+    int64_t deadline_us = esp_timer_get_time() + SI523_RAW_CMD_TIMEOUT_US;
+    esp_rom_delay_us(SI523_FAST_POLL_SETTLE_US);
+
+    esp_err_t poll_err = ESP_OK;
+    bool timed_out = false;
+    while (true)
     {
-        vTaskDelay(1);
-        if (read_reg_checked(SI523_REG_COM_IRQ, &reg_val) != ESP_OK)
+        poll_err = read_reg_checked(SI523_REG_COM_IRQ, &reg_val);
+        if (poll_err != ESP_OK)
         {
-            i2c_err = true;
             break;
         }
-        timeout--;
-    } while ((timeout != 0U) && !(reg_val & SI523_COM_IRQ_TIMER_BIT) && !(reg_val & wait_for));
-
-    clear_bit_mask(SI523_REG_BIT_FRAMING, SI523_BIT_FRAMING_START);
-
-    uint8_t err_reg = 0;
-    if (!i2c_err && ((reg_val & (wait_for | SI523_COM_IRQ_TIMER_BIT)) != 0U) &&
-        read_reg_checked(SI523_REG_ERROR, &err_reg) == ESP_OK)
-    {
-        if ((err_reg & SI523_ERR_FLAG_MASK) == 0U)
+        if ((reg_val & (SI523_COM_IRQ_TIMER_BIT | wait_for)) != 0U)
         {
-            if ((reg_val & irq_en & SI523_COM_IRQ_TIMER_BIT) != 0U)
+            break;
+        }
+        if (esp_timer_get_time() >= deadline_us)
+        {
+            timed_out = true;
+            break;
+        }
+        vTaskDelay(1);
+    }
+
+    esp_err_t stop_err = clear_bit_mask(SI523_REG_BIT_FRAMING, SI523_BIT_FRAMING_START);
+    esp_err_t result = ESP_ERR_NOT_FOUND;
+
+    if (poll_err != ESP_OK)
+    {
+        result = poll_err;
+    }
+    else if (stop_err != ESP_OK)
+    {
+        result = stop_err;
+    }
+    else if (!timed_out && ((reg_val & (wait_for | SI523_COM_IRQ_TIMER_BIT)) != 0U))
+    {
+        uint8_t err_reg = 0;
+        ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_ERROR, &err_reg), TAG, "Transceive error read failed");
+        if ((err_reg & SI523_ERR_FLAG_MASK) == 0U &&
+            (reg_val & irq_en & SI523_COM_IRQ_TIMER_BIT) == 0U &&
+            (reg_val & wait_for) != 0U)
+        {
+            if (cmd == SI523_CMD_TRANSCEIVE)
             {
-                ret_status = SI523_RF_NO_TAG;
-            }
-            else if ((reg_val & wait_for) != 0U)
-            {
-                ret_status = SI523_RF_OK;
-                if (cmd == SI523_CMD_TRANSCEIVE)
+                uint8_t fifo_cnt = 0;
+                uint8_t ctrl_reg = 0;
+                ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_FIFO_LEVEL, &fifo_cnt), TAG, "FIFO level read failed");
+                ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_CONTROL, &ctrl_reg), TAG, "FIFO control read failed");
+
+                uint8_t last_bits = ctrl_reg & 0x07U;
+                uint32_t recv_bits = (last_bits != 0U && fifo_cnt > 0U)
+                                         ? ((uint32_t)(fifo_cnt - 1U) * 8U + last_bits)
+                                         : ((uint32_t)fifo_cnt * 8U);
+                if (fifo_cnt > SI523_MAX_RLEN)
                 {
-                    uint8_t fifo_cnt = 0;
-                    uint8_t ctrl_reg = 0;
-                    if (read_reg_checked(SI523_REG_FIFO_LEVEL, &fifo_cnt) == ESP_OK &&
-                        read_reg_checked(SI523_REG_CONTROL, &ctrl_reg) == ESP_OK)
-                    {
-                        uint8_t last_bits = ctrl_reg & 0x07U;
-                        if (fifo_cnt > 0U)
-                        {
-                            *out_bits = (last_bits != 0U)
-                                            ? ((uint32_t)(fifo_cnt - 1U) * 8U + last_bits)
-                                            : ((uint32_t)fifo_cnt * 8U);
-                            if (fifo_cnt > SI523_MAX_RLEN)
-                            {
-                                fifo_cnt = SI523_MAX_RLEN;
-                            }
-                            for (uint8_t i = 0; i < fifo_cnt; i++)
-                            {
-                                if (read_reg_checked(SI523_REG_FIFO_DATA, &out_buf[i]) != ESP_OK)
-                                {
-                                    ret_status = SI523_RF_ERR;
-                                    *out_bits = 0;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        ret_status = SI523_RF_ERR;
-                    }
+                    fifo_cnt = SI523_MAX_RLEN;
                 }
+                for (uint8_t i = 0; i < fifo_cnt; i++)
+                {
+                    ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_FIFO_DATA, &out_buf[i]), TAG, "FIFO data read failed");
+                }
+                *out_bits = recv_bits;
             }
+            result = ESP_OK;
         }
     }
 
-    set_bit_mask(SI523_REG_CONTROL, SI523_CONTROL_STOP_TIMER);
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
-    return ret_status;
+    ESP_RETURN_ON_ERROR(set_bit_mask(SI523_REG_CONTROL, SI523_CONTROL_STOP_TIMER), TAG, "Timer stop failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "Transceive stop failed");
+    return result;
 }
 
-static uint8_t picc_request(uint8_t req_code, uint8_t *tag_type)
+static esp_err_t picc_request(uint8_t req_code, uint8_t *tag_type)
 {
     uint32_t recv_bits = 0;
     uint8_t fifo_buf[SI523_MAX_RLEN] = {0};
 
-    clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON);
-    (void)write_reg(SI523_REG_BIT_FRAMING, 0x07U);
-    set_bit_mask(SI523_REG_TX_CONTROL, SI523_TX_CTRL_ANTENNA_MASK);
+    ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON), TAG, "REQ crypto clr failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_BIT_FRAMING, 0x07U), TAG, "REQ framing failed");
+    ESP_RETURN_ON_ERROR(antenna_on_fast(), TAG, "REQ antenna enable failed");
 
     fifo_buf[0] = req_code;
-    uint8_t status = transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 1, fifo_buf, &recv_bits);
-    if ((status == SI523_RF_OK) && (recv_bits == 0x10U))
+    esp_err_t status = transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 1, fifo_buf, &recv_bits);
+    if (status != ESP_OK)
     {
-        tag_type[0] = fifo_buf[0];
-        tag_type[1] = fifo_buf[1];
-        return SI523_RF_OK;
+        return status;
     }
-    return SI523_RF_ERR;
+    if (recv_bits != 0x10U)
+    {
+        return ESP_ERR_NOT_FOUND;
+    }
+    tag_type[0] = fifo_buf[0];
+    tag_type[1] = fifo_buf[1];
+    return ESP_OK;
 }
 
-static uint8_t picc_anticoll(uint8_t *uid, uint8_t level)
+static esp_err_t picc_anticoll(uint8_t *uid, uint8_t level)
 {
     uint8_t xor_chk = 0;
     uint32_t recv_bits = 0;
     uint8_t fifo_buf[SI523_MAX_RLEN] = {0};
 
-    clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON);
-    (void)write_reg(SI523_REG_BIT_FRAMING, 0x00U);
-    clear_bit_mask(SI523_REG_COLL, SI523_COLL_VALUES_AFTER);
+    ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON), TAG, "ANTICOLL crypto clr failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_BIT_FRAMING, 0x00U), TAG, "ANTICOLL framing failed");
+    ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_COLL, SI523_COLL_VALUES_AFTER), TAG, "ANTICOLL coll clr failed");
 
     fifo_buf[0] = level;
     fifo_buf[1] = 0x20U;
-    uint8_t status = transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 2, fifo_buf, &recv_bits);
-
-    if (status == SI523_RF_OK && recv_bits >= 40U)
+    esp_err_t status = transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 2, fifo_buf, &recv_bits);
+    if (status == ESP_OK)
     {
-        for (uint8_t i = 0; i < 4; i++)
+        if (recv_bits < 40U)
         {
-            uid[i] = fifo_buf[i];
-            xor_chk ^= fifo_buf[i];
+            status = ESP_ERR_NOT_FOUND;
         }
-        if (xor_chk != fifo_buf[4])
+        else
         {
-            status = SI523_RF_ERR;
+            for (uint8_t i = 0; i < 4U; i++)
+            {
+                xor_chk ^= fifo_buf[i];
+            }
+            if (xor_chk != fifo_buf[4])
+            {
+                status = ESP_ERR_NOT_FOUND;
+            }
+            else
+            {
+                memcpy(uid, fifo_buf, 4U);
+            }
         }
     }
-    else
-    {
-        status = SI523_RF_ERR;
-    }
 
-    set_bit_mask(SI523_REG_COLL, SI523_COLL_VALUES_AFTER);
-    return status;
+    esp_err_t restore_err = set_bit_mask(SI523_REG_COLL, SI523_COLL_VALUES_AFTER);
+    return (restore_err != ESP_OK) ? restore_err : status;
 }
 
-static uint8_t picc_select(const uint8_t *uid, uint8_t level, uint8_t *sak)
+static esp_err_t picc_select(const uint8_t *uid, uint8_t level, uint8_t *sak)
 {
     uint32_t recv_bits = 0;
     uint8_t fifo_buf[SI523_MAX_RLEN] = {0};
@@ -490,60 +515,77 @@ static uint8_t picc_select(const uint8_t *uid, uint8_t level, uint8_t *sak)
     fifo_buf[0] = level;
     fifo_buf[1] = 0x70U;
     fifo_buf[6] = 0U;
-    for (uint8_t i = 0; i < 4; i++)
+    for (uint8_t i = 0; i < 4U; i++)
     {
-        fifo_buf[i + 2] = uid[i];
+        fifo_buf[i + 2U] = uid[i];
         fifo_buf[6] ^= uid[i];
     }
 
-    if (calculate_crc(fifo_buf, 7, &fifo_buf[7]) != ESP_OK)
-    {
-        return SI523_RF_ERR;
-    }
-    clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON);
+    ESP_RETURN_ON_ERROR(calculate_crc(fifo_buf, 7, &fifo_buf[7]), TAG, "SELECT CRC failed");
+    ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON), TAG, "SELECT crypto clr failed");
 
-    uint8_t status = transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 9, fifo_buf, &recv_bits);
-    if ((status == SI523_RF_OK) && (recv_bits == 0x18U))
+    esp_err_t status = transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 9, fifo_buf, &recv_bits);
+    if (status != ESP_OK)
     {
-        uint8_t sak_crc[2] = {0};
-        if (calculate_crc(fifo_buf, 1, sak_crc) == ESP_OK &&
-            sak_crc[0] == fifo_buf[1] && sak_crc[1] == fifo_buf[2])
-        {
-            *sak = fifo_buf[0];
-            return SI523_RF_OK;
-        }
+        return status;
+    }
+    if (recv_bits != 0x18U)
+    {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    uint8_t sak_crc[2] = {0};
+    ESP_RETURN_ON_ERROR(calculate_crc(fifo_buf, 1, sak_crc), TAG, "SAK CRC failed");
+    if (sak_crc[0] != fifo_buf[1] || sak_crc[1] != fifo_buf[2])
+    {
         ESP_LOGW(TAG, "SELECT SAK CRC-A mismatch");
+        return ESP_ERR_NOT_FOUND;
     }
-    return SI523_RF_ERR;
+    *sak = fifo_buf[0];
+    return ESP_OK;
 }
 
-static void type_a_init(void)
+static void picc_halt(void)
 {
-    antenna_off();
-    clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON);
-    set_bit_mask(SI523_REG_COM_IEN, SI523_COM_IEN_DEFAULT);
-
-    (void)write_reg(SI523_REG_MODE, 0x3DU);
-    (void)write_reg(SI523_REG_MOD_WIDTH, 0x26U);
-    (void)write_reg(SI523_REG_RX_SEL, 0x86U);
-    (void)write_reg(SI523_REG_RF_CFG, SI523_RF_CFG_DEFAULT);
-    (void)write_reg(SI523_REG_TX_AUTO, 0x40U);
-    (void)write_reg(SI523_REG_TX_MODE, 0x00U);
-    (void)write_reg(SI523_REG_RX_MODE, 0x00U);
-    (void)write_reg(SI523_REG_CONTROL, 0x10U);
-
-    (void)write_reg(SI523_REG_T_MODE, 0x80U);
-    (void)write_reg(SI523_REG_T_PRESCALER, 0xA9U);
-    (void)write_reg(SI523_REG_T_RELOAD_H, 0x03U);
-    (void)write_reg(SI523_REG_T_RELOAD_L, 0xE8U);
-
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
-    clear_bit_mask(SI523_REG_COMMAND, SI523_CMD_RCV_OFF_BIT);
-
-    antenna_on();
+    uint8_t fifo_buf[4] = {SI523_PICC_HALT, 0x00U, 0x00U, 0x00U};
+    if (calculate_crc(fifo_buf, 2U, &fifo_buf[2]) == ESP_OK)
+    {
+        uint32_t recv_bits = 0;
+        (void)transceive_cmd(SI523_CMD_TRANSCEIVE, fifo_buf, 4U, fifo_buf, &recv_bits);
+    }
 }
 
-static uint8_t type_a_get_uid(uint8_t *uid, uint8_t *uid_len)
+static esp_err_t type_a_init(bool enable_tx)
+{
+    ESP_RETURN_ON_ERROR(antenna_off(), TAG, "Type-A antenna off failed");
+    ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON), TAG, "Type-A crypto clr failed");
+    ESP_RETURN_ON_ERROR(set_bit_mask(SI523_REG_COM_IEN, SI523_COM_IEN_DEFAULT), TAG, "Type-A IRQ cfg failed");
+
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_MODE, 0x3DU), TAG, "Type-A MODE failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_MOD_WIDTH, 0x26U), TAG, "Type-A MOD_WIDTH failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_RX_SEL, 0x86U), TAG, "Type-A RX_SEL failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_RF_CFG, SI523_RF_CFG_DEFAULT), TAG, "Type-A RF_CFG failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_TX_AUTO, 0x40U), TAG, "Type-A TX_AUTO failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_TX_MODE, 0x00U), TAG, "Type-A TX_MODE failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_RX_MODE, 0x00U), TAG, "Type-A RX_MODE failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_CONTROL, 0x10U), TAG, "Type-A CONTROL failed");
+
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_T_MODE, 0x80U), TAG, "Type-A T_MODE failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_T_PRESCALER, 0xA9U), TAG, "Type-A T_PRESCALER failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_T_RELOAD_H, 0x03U), TAG, "Type-A T_RELOAD_H failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_T_RELOAD_L, 0xE8U), TAG, "Type-A T_RELOAD_L failed");
+
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "Type-A IDLE failed");
+    ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_COMMAND, SI523_CMD_RCV_OFF_BIT), TAG, "Type-A RX enable failed");
+
+    if (enable_tx)
+    {
+        return antenna_on_fast();
+    }
+    return ESP_OK;
+}
+
+static esp_err_t type_a_get_uid(uint8_t *uid, uint8_t *uid_len)
 {
     static const uint8_t anticoll_levels[3] = {
         SI523_PICC_ANTICOLL1,
@@ -558,7 +600,7 @@ static uint8_t type_a_get_uid(uint8_t *uid, uint8_t *uid_len)
 
     if (uid == NULL || uid_len == NULL)
     {
-        return SI523_RF_ERR;
+        return ESP_ERR_INVALID_ARG;
     }
 
     uint8_t atqa[2] = {0};
@@ -566,34 +608,44 @@ static uint8_t type_a_get_uid(uint8_t *uid, uint8_t *uid_len)
     uint8_t sak = 0;
     uint8_t offset = 0;
     bool req_ok = false;
+    uint8_t matched_gain_idx = s_last_rx_gain_idx;
 
-    for (uint8_t g = 0; g < 3; g++)
+    for (uint8_t g = 0; g < 3U; g++)
     {
-        set_rx_gain(rx_gains[g]);
-        if (picc_request(SI523_PICC_REQ_IDL, atqa) == SI523_RF_OK)
+        uint8_t idx = (uint8_t)((s_last_rx_gain_idx + g) % 3U);
+        ESP_RETURN_ON_ERROR(set_rx_gain(rx_gains[idx]), TAG, "Type-A RX gain failed");
+        esp_err_t status = picc_request(SI523_PICC_REQ_IDL, atqa);
+        if (status == ESP_OK)
         {
             req_ok = true;
+            matched_gain_idx = idx;
             break;
+        }
+        if (status != ESP_ERR_NOT_FOUND)
+        {
+            return status;
         }
     }
     if (!req_ok)
     {
         ESP_LOGD(TAG, "Type-A request found no card");
-        return SI523_RF_NO_TAG;
+        return ESP_ERR_NOT_FOUND;
     }
 
-    for (uint8_t level = 0; level < 3; level++)
+    for (uint8_t level = 0; level < 3U; level++)
     {
-        uint8_t *seg = &uid_buf[level * 4];
-        if (picc_anticoll(seg, anticoll_levels[level]) != SI523_RF_OK)
+        uint8_t *seg = &uid_buf[level * 4U];
+        esp_err_t status = picc_anticoll(seg, anticoll_levels[level]);
+        if (status != ESP_OK)
         {
-            ESP_LOGW(TAG, "Anticoll L%u failed", (unsigned)(level + 1U));
-            return SI523_RF_ERR;
+            ESP_LOGW(TAG, "Anticoll L%u failed (%s)", (unsigned)(level + 1U), esp_err_to_name(status));
+            return status;
         }
-        if (picc_select(seg, anticoll_levels[level], &sak) != SI523_RF_OK)
+        status = picc_select(seg, anticoll_levels[level], &sak);
+        if (status != ESP_OK)
         {
-            ESP_LOGW(TAG, "Select L%u failed", (unsigned)(level + 1U));
-            return SI523_RF_ERR;
+            ESP_LOGW(TAG, "Select L%u failed (%s)", (unsigned)(level + 1U), esp_err_to_name(status));
+            return status;
         }
 
         uint8_t seg_len = (level < 2U && seg[0] == 0x88U) ? 3U : 4U;
@@ -601,7 +653,7 @@ static uint8_t type_a_get_uid(uint8_t *uid, uint8_t *uid_len)
         if ((uint16_t)offset + seg_len > DRV_SI523_UID_MAX_LEN)
         {
             ESP_LOGW(TAG, "UID overflow blocked (offset=%u, seg=%u)", offset, seg_len);
-            return SI523_RF_ERR;
+            return ESP_ERR_NOT_FOUND;
         }
         memcpy(uid + offset, seg_src, seg_len);
         offset += seg_len;
@@ -613,46 +665,55 @@ static uint8_t type_a_get_uid(uint8_t *uid, uint8_t *uid_len)
         if (level == 2U)
         {
             ESP_LOGW(TAG, "Invalid cascade bit still set at L3");
-            return SI523_RF_ERR;
+            return ESP_ERR_NOT_FOUND;
         }
     }
 
     if (offset != 4U && offset != 7U && offset != 10U)
     {
         ESP_LOGW(TAG, "Invalid ISO14443A UID length: %u", offset);
-        return SI523_RF_ERR;
+        return ESP_ERR_NOT_FOUND;
     }
 
+    s_last_rx_gain_idx = matched_gain_idx;
     *uid_len = offset;
     ESP_LOGI(TAG, "UID detected (len=%u)", *uid_len);
-    return SI523_RF_OK;
+    return ESP_OK;
 }
 
-static inline void write_acd_reg(uint8_t acd_reg, uint8_t value)
+static inline esp_err_t write_acd_reg(uint8_t acd_reg, uint8_t value)
 {
-    (void)write_reg(SI523_REG_PAGE2, (uint8_t)((acd_reg << 2) | 0x40U));
-    (void)write_reg(SI523_REG_ACD_CFG, value);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_PAGE2, (uint8_t)((acd_reg << 2) | 0x40U)),
+                        TAG, "ACD page select failed");
+    return write_reg(SI523_REG_ACD_CFG, value);
 }
 
-static inline uint8_t read_acd_reg(uint8_t acd_reg)
+static inline esp_err_t read_acd_reg(uint8_t acd_reg, uint8_t *out_val)
 {
-    (void)write_reg(SI523_REG_PAGE2, (uint8_t)((acd_reg << 2) | 0x40U));
-    return read_reg(SI523_REG_ACD_CFG);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_PAGE2, (uint8_t)((acd_reg << 2) | 0x40U)),
+                        TAG, "ACD page select failed");
+    return read_reg_checked(SI523_REG_ACD_CFG, out_val);
 }
 
-static uint8_t trigger_single_acd_adc(void)
+static esp_err_t trigger_single_acd_adc(uint8_t *out_val)
 {
-    /* Datasheet Sec 6.3.1: write ADC_EXCUTE, wait >100us, write ADC_EXCUTE again, read 0x0F_G */
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_ADC_EXCUTE);
+    /* Datasheet Sec 6.3.1: write ADC_EXCUTE twice, waiting >=100us after each write, then read 0x0F_G */
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_ADC_EXCUTE), TAG, "First ADC_EXCUTE failed");
     esp_rom_delay_us(150);
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_ADC_EXCUTE);
-    esp_rom_delay_us(50);
-    return read_acd_reg(SI523_ACD_REG_ADC_VAL);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_ADC_EXCUTE), TAG, "Second ADC_EXCUTE failed");
+    esp_rom_delay_us(150);
+    return read_acd_reg(SI523_ACD_REG_ADC_VAL, out_val);
 }
 
-static uint8_t sample_acd_adc(uint8_t k_val, uint8_t *out_span)
+static esp_err_t sample_acd_adc(uint8_t k_val, uint8_t *out_val, uint8_t *out_span)
 {
-    write_acd_reg(SI523_ACD_REG_LPD_CFG1, k_val);
+    *out_val = 0U;
+    if (out_span != NULL)
+    {
+        *out_span = 0x7FU;
+    }
+
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_LPD_CFG1, k_val), TAG, "ACD K config failed");
     esp_rom_delay_us(200);
 
     uint8_t min_v = 0x7FU;
@@ -662,14 +723,11 @@ static uint8_t sample_acd_adc(uint8_t k_val, uint8_t *out_span)
 
     for (uint8_t m = 0; m < 12U; m++)
     {
-        uint8_t sample = trigger_single_acd_adc();
+        uint8_t sample = 0;
+        ESP_RETURN_ON_ERROR(trigger_single_acd_adc(&sample), TAG, "ACD ADC sample failed");
         if (sample == 0U || sample == 0x7FU)
         {
-            if (out_span != NULL)
-            {
-                *out_span = 0x7FU;
-            }
-            return 0U;
+            return ESP_ERR_INVALID_RESPONSE;
         }
         if (sample < min_v)
         {
@@ -688,7 +746,12 @@ static uint8_t sample_acd_adc(uint8_t k_val, uint8_t *out_span)
     {
         *out_span = (valid > 0U) ? (uint8_t)(max_v - min_v) : 0x7FU;
     }
-    return (valid > 0U) ? (uint8_t)(sum / valid) : 0U;
+    if (valid == 0U)
+    {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    *out_val = (uint8_t)(sum / valid);
+    return ESP_OK;
 }
 
 static uint8_t clamp_acd_delta(uint8_t k_val, uint8_t c_val, uint16_t raw_delta)
@@ -713,19 +776,26 @@ static uint8_t clamp_acd_delta(uint8_t k_val, uint8_t c_val, uint16_t raw_delta)
     return (uint8_t)delta;
 }
 
-static void acd_auto_calc(void)
+static esp_err_t prepare_acd_rf(bool enable_tx)
+{
+    ESP_RETURN_ON_ERROR(soft_reset(), TAG, "ACD soft reset failed");
+    ESP_RETURN_ON_ERROR(type_a_init(enable_tx), TAG, "ACD Type-A config failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_TX_CONTROL, 0x83U), TAG, "ACD TX config failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_GS_N_ON, (uint8_t)((s_gsn_value << 4) | 0x08U)),
+                        TAG, "ACD GSN config failed");
+    return ESP_OK;
+}
+
+static esp_err_t acd_auto_calc(void)
 {
     static const uint8_t vcon_table[8] = {0x0FU, 0x0EU, 0x0DU, 0x0CU, 0x0BU, 0x0AU, 0x09U, 0x08U};
 
     hard_reset();
-    soft_reset();
-    type_a_init();
-    (void)write_reg(SI523_REG_TX_CONTROL, 0x83U);
     s_gsn_value = SI523_GSN_NOMINAL;
-    (void)write_reg(SI523_REG_GS_N_ON, (uint8_t)((s_gsn_value << 4) | 0x08U));
+    ESP_RETURN_ON_ERROR(prepare_acd_rf(true), TAG, "AutoCalc RF init failed");
     vTaskDelay(1); /* Let 13.56MHz antenna resonator & envelope capacitor settle before ADC sweeps */
 
-    /* Prefer TR=1x (0x00) centered near SI523_ACD_TARGET_MID; never allow 7x/15x noise amplification */
+    /* Prefer TR=1x (0x00) centered near SI523_ACD_TARGET_MID; avoid 7x/15x noise amplification */
     uint8_t best_k = 0;
     uint8_t best_c = 0;
     uint8_t best_span = 0x7FU;
@@ -737,8 +807,13 @@ static void acd_auto_calc(void)
         {
             uint8_t k_cand = (uint8_t)((tr << 5) | vcon_table[i]);
             uint8_t span = 0;
-            uint8_t val = sample_acd_adc(k_cand, &span);
-            if (val >= 0x18U && val <= 0x6CU && span <= 0x14U)
+            uint8_t val = 0;
+            esp_err_t sample_err = sample_acd_adc(k_cand, &val, &span);
+            if (sample_err != ESP_ERR_INVALID_RESPONSE)
+            {
+                ESP_RETURN_ON_ERROR(sample_err, TAG, "AutoCalc ADC sweep I2C failed");
+            }
+            if (sample_err == ESP_OK && val >= 0x18U && val <= 0x6CU && span <= 0x14U)
             {
                 uint8_t dist = (val > SI523_ACD_TARGET_MID)
                                    ? (uint8_t)(val - SI523_ACD_TARGET_MID)
@@ -776,27 +851,25 @@ static void acd_auto_calc(void)
         best_span = 0x0AU;
     }
 
-    /* Stage 2: re-initialize RF cleanly with >=10ms carrier settle & sample across ~150ms (>1 Wi-Fi beacon) */
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
-    soft_reset();
-    type_a_init();
-    (void)write_reg(SI523_REG_TX_CONTROL, 0x83U);
-    (void)write_reg(SI523_REG_GS_N_ON, (uint8_t)((s_gsn_value << 4) | 0x08U));
-    write_acd_reg(SI523_ACD_REG_LPD_CFG1, s_acd_lpd_cfg);
+    /* Stage 2: re-initialize RF cleanly & sample across ~150ms (>1 Wi-Fi beacon) */
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "AutoCalc sweep stop failed");
+    ESP_RETURN_ON_ERROR(prepare_acd_rf(true), TAG, "AutoCalc Stage2 RF init failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_LPD_CFG1, s_acd_lpd_cfg), TAG, "AutoCalc Stage2 K failed");
     vTaskDelay(1);
 
     uint8_t samples[15] = {0};
     uint8_t valid_cnt = 0;
     for (uint8_t j = 0; j < 15U; j++)
     {
-        uint8_t s = trigger_single_acd_adc();
+        uint8_t s = 0;
+        ESP_RETURN_ON_ERROR(trigger_single_acd_adc(&s), TAG, "AutoCalc Stage2 ADC failed");
         if (s != 0U && s != 0x7FU)
         {
             samples[valid_cnt++] = s;
         }
         vTaskDelay(1);
     }
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COMMAND, SI523_CMD_IDLE), TAG, "AutoCalc Stage2 stop failed");
 
     if (valid_cnt >= 6U)
     {
@@ -840,90 +913,115 @@ static void acd_auto_calc(void)
     ESP_LOGI(TAG, "ACD AutoCalc: K=0x%02X (TR=%ux), C=0x%02X, Delta=0x%02X (span=%u), GSN=%u",
              s_acd_lpd_cfg, (tr_bits == 0U) ? 1U : 3U, s_acd_ref_val,
              s_acd_delta, best_span, s_gsn_value);
+    return ESP_OK;
 }
 
-static void acd_arm(void)
+static esp_err_t acd_arm(void)
 {
-    (void)write_reg(SI523_REG_COM_IRQ, 0x7FU);
-    (void)write_reg(SI523_REG_DIV_IRQ, 0x7FU);
-    write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_FLAG_CLEAR);
-    write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CLEAR_VAL);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COM_IRQ, 0x7FU), TAG, "ACD COM IRQ clear failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_DIV_IRQ, 0x7FU), TAG, "ACD DIV IRQ clear failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_FLAG_CLEAR), TAG, "ACD flag clear failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CLEAR_VAL), TAG, "ACD ACC clear failed");
 
-    write_acd_reg(SI523_ACD_REG_RCCFG1, SI523_ACD_RCCFG1_DEFAULT);
-    write_acd_reg(SI523_ACD_REG_ACRDCFG, SI523_ACD_ACRDCFG_DEFAULT);
-    write_acd_reg(SI523_ACD_REG_MAN_REF, s_acd_ref_val);
-    write_acd_reg(SI523_ACD_REG_VAL_DELTA, s_acd_delta);
-    write_acd_reg(SI523_ACD_REG_WDT_CNT, SI523_ACD_WDT_CNT_DEFAULT);
-    write_acd_reg(SI523_ACD_REG_ARI_CFG, SI523_ACD_ARI_CFG_DEFAULT);
-    write_acd_reg(SI523_ACD_REG_LPD_CFG1, s_acd_lpd_cfg);
-    write_acd_reg(SI523_ACD_REG_RF_LOW_DET, SI523_ACD_RF_LOW_DET_DEFAULT);
-    write_acd_reg(SI523_ACD_REG_IRQ_EN, SI523_ACD_IRQ_EN_DEFAULT);
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_RCCFG1, SI523_ACD_RCCFG1_DEFAULT), TAG, "ACD RCCFG1 failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_ACRDCFG, SI523_ACD_ACRDCFG_DEFAULT), TAG, "ACD ACRDCFG failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_MAN_REF, s_acd_ref_val), TAG, "ACD MAN_REF failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_VAL_DELTA, s_acd_delta), TAG, "ACD DELTA failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_WDT_CNT, SI523_ACD_WDT_CNT_DEFAULT), TAG, "ACD WDT failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_ARI_CFG, SI523_ACD_ARI_CFG_DEFAULT), TAG, "ACD ARI failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_LPD_CFG1, s_acd_lpd_cfg), TAG, "ACD K failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_RF_LOW_DET, SI523_ACD_RF_LOW_DET_DEFAULT), TAG, "ACD RF_LOW failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_IRQ_EN, SI523_ACD_IRQ_EN_DEFAULT), TAG, "ACD IRQ_EN failed");
 
-    (void)write_reg(SI523_REG_COM_IEN, SI523_COM_IEN_DEFAULT);
-    (void)write_reg(SI523_REG_DIV_IEN, SI523_DIV_IEN_DEFAULT);
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_COM_IEN, SI523_COM_IEN_DEFAULT), TAG, "ACD COM_IEN failed");
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_DIV_IEN, SI523_DIV_IEN_DEFAULT), TAG, "ACD DIV_IEN failed");
 
-    write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CFG_DEFAULT);
-    (void)write_reg(SI523_REG_COMMAND, SI523_CMD_ACD_ENTER);
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CFG_DEFAULT), TAG, "ACD ACC enable failed");
+    return write_reg(SI523_REG_COMMAND, SI523_CMD_ACD_ENTER);
 }
 
-static void enter_acd_mode(bool recalibrate)
+static esp_err_t enter_acd_mode(bool recalibrate)
 {
     if (recalibrate)
     {
-        acd_auto_calc();
+        ESP_RETURN_ON_ERROR(acd_auto_calc(), TAG, "ACD recalibration failed");
     }
     else
     {
-        soft_reset();
-        type_a_init();
-        (void)write_reg(SI523_REG_TX_CONTROL, 0x83U);
-        (void)write_reg(SI523_REG_GS_N_ON, (uint8_t)((s_gsn_value << 4) | 0x08U));
-        write_acd_reg(SI523_ACD_REG_LPD_CFG1, s_acd_lpd_cfg);
+        ESP_RETURN_ON_ERROR(prepare_acd_rf(false), TAG, "ACD entry RF init failed");
+        ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_LPD_CFG1, s_acd_lpd_cfg), TAG, "ACD entry K failed");
     }
-    acd_arm();
+    return acd_arm();
 }
 
-static uint8_t process_acd_irq(void)
+static esp_err_t process_acd_irq(uint8_t *out_event)
 {
-    uint8_t div_irq = read_reg(SI523_REG_DIV_IRQ);
-    if (div_irq & 0x40U)
+    *out_event = 0U;
+
+    uint8_t div_irq = 0;
+    ESP_RETURN_ON_ERROR(read_reg_checked(SI523_REG_DIV_IRQ, &div_irq), TAG, "ACD IRQ read failed");
+    if ((div_irq & 0x40U) != 0U)
     {
-        (void)write_reg(SI523_REG_DIV_IRQ, 0x40U);
-        return 1;
+        ESP_RETURN_ON_ERROR(write_reg(SI523_REG_DIV_IRQ, 0x40U), TAG, "ACD card IRQ clear failed");
+        *out_event = 1U;
+        return ESP_OK;
     }
-    if (div_irq & 0x20U)
+    if ((div_irq & 0x20U) != 0U)
     {
-        (void)write_reg(SI523_REG_DIV_IRQ, 0x20U);
-        return 2;
+        ESP_RETURN_ON_ERROR(write_reg(SI523_REG_DIV_IRQ, 0x20U), TAG, "ACD timer IRQ clear failed");
+        *out_event = 2U;
+        return ESP_OK;
     }
 
-    (void)write_reg(SI523_REG_DIV_IRQ, 0x60U);
-    write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_FLAG_CLEAR);
-    write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CLEAR_VAL);
-    return 0;
+    ESP_RETURN_ON_ERROR(write_reg(SI523_REG_DIV_IRQ, 0x60U), TAG, "ACD other IRQ clear failed");
+    ESP_RETURN_ON_ERROR(write_acd_reg(SI523_ACD_REG_IRQ_FLAG, SI523_ACD_IRQ_FLAG_CLEAR), TAG, "ACD sub-IRQ clear failed");
+    return write_acd_reg(SI523_ACD_REG_ACC_CFG, SI523_ACD_ACC_CLEAR_VAL);
 }
 
-static void handle_card_irq(void)
+static esp_err_t handle_card_irq(void)
 {
-    static uint8_t s_consec_fails = 0;
     uint8_t uid[DRV_SI523_UID_MAX_LEN] = {0};
     uint8_t uid_len = 0;
     bool read_ok = false;
 
-    soft_reset();
-    type_a_init();
-
     for (uint8_t i = 0; i < SI523_READ_RETRY_PER_IRQ; i++)
     {
-        if (type_a_get_uid(uid, &uid_len) == SI523_RF_OK)
+        if (i == 0U)
+        {
+            /* Fast wake from ACD AutoPoll preserving Type-A configuration; full reset only on retry */
+            ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_COMMAND, SI523_CMD_RCV_OFF_BIT), TAG, "Fast wake RCV failed");
+            ESP_RETURN_ON_ERROR(clear_bit_mask(SI523_REG_STATUS2, SI523_STATUS2_CRYPTO1_ON), TAG, "Fast wake crypto failed");
+            ESP_RETURN_ON_ERROR(antenna_on_fast(), TAG, "Fast wake antenna failed");
+        }
+        else
+        {
+            ESP_RETURN_ON_ERROR(soft_reset(), TAG, "Retry soft reset failed");
+            ESP_RETURN_ON_ERROR(type_a_init(true), TAG, "Retry Type-A config failed");
+        }
+
+        esp_err_t status = type_a_get_uid(uid, &uid_len);
+        if (status == ESP_OK)
         {
             read_ok = true;
             break;
         }
+        if (status != ESP_ERR_NOT_FOUND)
+        {
+            return status;
+        }
     }
 
+    int64_t now_us = esp_timer_get_time();
     if (!read_ok)
     {
+        /* Relative ACD (ACDMode=1) also fires when removing a card shortly after a valid scan; don't raise Delta */
+        bool in_removal_grace = (s_last_card_us > 0) && ((now_us - s_last_card_us) < SI523_CARD_REMOVAL_GRACE_US);
+        if (in_removal_grace)
+        {
+            ESP_LOGD(TAG, "Ignoring post-card removal ACD edge within grace window");
+            return enter_acd_mode(false);
+        }
+
         s_consec_fails++;
         bool recalibrate = (s_consec_fails >= SI523_RECALIB_FAIL_THRESHOLD);
         if (s_noise_backoff < SI523_ACD_NOISE_BACKOFF_MAX)
@@ -944,32 +1042,41 @@ static void handle_card_irq(void)
         {
             /* Step Delta upward immediately instead of re-arming with the same false-triggering threshold */
             s_acd_delta = clamp_acd_delta(s_acd_lpd_cfg, s_acd_ref_val,
-                                              (uint16_t)s_acd_delta + SI523_ACD_RETRY_DELTA_STEP);
+                                          (uint16_t)s_acd_delta + SI523_ACD_RETRY_DELTA_STEP);
             ESP_LOGW(TAG, "No card after retries (%u/%u), raising Delta=0x%02X",
                      s_consec_fails, SI523_RECALIB_FAIL_THRESHOLD, s_acd_delta);
         }
-        enter_acd_mode(recalibrate);
-        return;
+        return enter_acd_mode(recalibrate);
     }
 
+    picc_halt();
     s_consec_fails = 0;
     if (s_noise_backoff > 0U)
     {
         s_noise_backoff--;
     }
 
-    /* Return Si523 to low-power ACD polling before invoking business callback */
-    enter_acd_mode(false);
+    bool same_uid = (uid_len == s_last_uid_len && memcmp(uid, s_last_uid, uid_len) == 0);
+    bool is_cooldown_dup = same_uid && (s_last_card_us > 0) &&
+                           ((now_us - s_last_card_us) < SI523_CARD_REPEAT_COOLDOWN_US);
+    memcpy(s_last_uid, uid, uid_len);
+    s_last_uid_len = uid_len;
+    s_last_card_us = now_us;
 
-    if (s_card_cb != NULL)
+    /* Return Si523 to low-power ACD polling before invoking business callback */
+    ESP_RETURN_ON_ERROR(enter_acd_mode(false), TAG, "Post-card ACD entry failed");
+
+    if (!is_cooldown_dup && s_card_cb != NULL)
     {
         s_card_cb(uid, uid_len, s_card_ctx);
     }
+    return ESP_OK;
 }
 
 static void si523_task(void *arg)
 {
     (void)arg;
+    uint8_t consecutive_errors = 0U;
     xSemaphoreTake(s_irq_sem, 0);
     (void)gpio_set_intr_type(LOCK_SI523_INT_PIN, GPIO_INTR_NEGEDGE);
     (void)gpio_intr_enable(LOCK_SI523_INT_PIN);
@@ -988,45 +1095,74 @@ static void si523_task(void *arg)
         s_rf_busy = true;
         (void)gpio_intr_disable(LOCK_SI523_INT_PIN);
         (void)gpio_set_intr_type(LOCK_SI523_INT_PIN, GPIO_INTR_DISABLE);
+        esp_err_t runtime_err = ESP_OK;
 
         if (s_recalib_pending)
         {
-            s_recalib_pending = false;
             ESP_LOGI(TAG, "Running deferred post-Wi-Fi ACD baseline calibration");
             vTaskDelay(pdMS_TO_TICKS(120));
             if (s_running)
             {
-                enter_acd_mode(true);
+                runtime_err = enter_acd_mode(true);
+            }
+            if (runtime_err == ESP_OK)
+            {
+                s_recalib_pending = false;
             }
         }
         else
         {
-            switch (process_acd_irq())
+            uint8_t irq_event = 0U;
+            runtime_err = process_acd_irq(&irq_event);
+            if (runtime_err == ESP_OK)
             {
-            case 1:
-                ESP_LOGD(TAG, "ACD_IRQ triggered, probing Type-A");
-                handle_card_irq();
-                break;
-            case 2:
-                ESP_LOGD(TAG, "ACDTIMER_IRQ: refreshing ACD");
-                enter_acd_mode(false);
-                break;
-            default:
-                ESP_LOGD(TAG, "Other IRQ: clearing and re-arming ACD");
-                enter_acd_mode(false);
-                break;
+                if (irq_event == 1U)
+                {
+                    ESP_LOGD(TAG, "ACD_IRQ triggered, probing Type-A");
+                    runtime_err = handle_card_irq();
+                }
+                else
+                {
+                    ESP_LOGD(TAG, "ACD timer/other IRQ (%u): refreshing ACD", irq_event);
+                    runtime_err = enter_acd_mode(false);
+                }
             }
         }
 
-        if (s_running && gpio_get_level(LOCK_SI523_INT_PIN) == 0)
+        if (runtime_err == ESP_OK && s_running && gpio_get_level(LOCK_SI523_INT_PIN) == 0)
         {
             ESP_LOGW(TAG, "INT pin still low after ACD entry, re-arming");
-            acd_arm();
+            runtime_err = acd_arm();
+        }
+
+        if (runtime_err != ESP_OK)
+        {
+            consecutive_errors++;
+            ESP_LOGE(TAG, "ACD runtime operation failed %u/%u (%s)",
+                     consecutive_errors, SI523_RUNTIME_FAIL_LIMIT, esp_err_to_name(runtime_err));
+            if (consecutive_errors >= SI523_RUNTIME_FAIL_LIMIT)
+            {
+                ESP_LOGW(TAG, "Backing off before Si523 ACD retry");
+                consecutive_errors = 0U;
+                vTaskDelay(pdMS_TO_TICKS(SI523_RUNTIME_BACKOFF_MS));
+            }
+            else
+            {
+                vTaskDelay(pdMS_TO_TICKS(SI523_RUNTIME_RETRY_MS));
+            }
+        }
+        else
+        {
+            consecutive_errors = 0U;
         }
 
         xSemaphoreTake(s_irq_sem, 0);
         if (s_running)
         {
+            if (runtime_err != ESP_OK)
+            {
+                xSemaphoreGive(s_irq_sem);
+            }
             (void)gpio_set_intr_type(LOCK_SI523_INT_PIN, GPIO_INTR_NEGEDGE);
             (void)gpio_intr_enable(LOCK_SI523_INT_PIN);
         }
@@ -1084,14 +1220,9 @@ esp_err_t drv_si523_init(drv_si523_card_cb_t cb, void *user_ctx)
     ESP_GOTO_ON_ERROR(gpio_intr_disable(LOCK_SI523_INT_PIN), cleanup, TAG, "Disable INT failed");
 
     hard_reset();
-    if (!probe_chip())
-    {
-        ESP_LOGW(TAG, "Si523 chip check failed, continuing initialization");
-    }
-
-    type_a_init();
-    acd_auto_calc();
-    acd_arm();
+    ESP_GOTO_ON_ERROR(probe_chip(), cleanup, TAG, "Si523 chip probe failed");
+    ESP_GOTO_ON_ERROR(acd_auto_calc(), cleanup, TAG, "Si523 ACD calibration failed");
+    ESP_GOTO_ON_ERROR(acd_arm(), cleanup, TAG, "Si523 ACD arm failed");
 
     s_running = true;
     if (xTaskCreate(si523_task, "drv_si523", LOCK_TASK_STACK_SI523,
@@ -1150,6 +1281,14 @@ esp_err_t drv_si523_deinit(void)
         s_irq_sem = NULL;
     }
     s_rf_busy = false;
+    s_recalib_pending = false;
+    s_noise_backoff = 0U;
+    s_gsn_value = SI523_GSN_NOMINAL;
+    s_last_rx_gain_idx = 0U;
+    s_consec_fails = 0U;
+    memset(s_last_uid, 0, sizeof(s_last_uid));
+    s_last_uid_len = 0U;
+    s_last_card_us = 0;
     s_card_cb = NULL;
     s_card_ctx = NULL;
     return ESP_OK;
